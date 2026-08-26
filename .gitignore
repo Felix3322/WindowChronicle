@@ -1,0 +1,23 @@
+# Build output
+bin/
+obj/
+publish/
+*.obj
+*.res
+*.pdb
+
+# Local capture data
+Records/
+*.partial/
+self-test-result.json
+*-smoke*.txt
+*-smoke*.jpg
+
+# IDE and OS
+.vs/
+.vscode/
+.idea/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
