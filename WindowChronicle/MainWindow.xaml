@@ -2,6 +2,245 @@
     x:Class="WindowChronicle.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
     xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:d="http://schemas.microsoft.com/expression/blend/2008"
+    xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+    mc:Ignorable="d"
     Title="窗口足迹">
-    <Grid x:Name="RootGrid" />
+
+    <Grid x:Name="RootGrid" RowDefinitions="48,*">
+
+        <!-- 标题栏：内容延伸进标题栏后由这块 Grid 承担拖拽区 -->
+        <Grid x:Name="AppTitleBar" Height="48" Padding="16,0,150,0"
+              ColumnDefinitions="Auto,Auto,Auto" Background="Transparent">
+            <Border Width="24" Height="24" CornerRadius="7" VerticalAlignment="Center"
+                    Background="{ThemeResource AccentFillColorDefaultBrush}">
+                <FontIcon Glyph="&#xE722;" FontSize="12"
+                          Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+            </Border>
+            <TextBlock Grid.Column="1" Text="窗口足迹" FontSize="13" FontWeight="SemiBold"
+                       VerticalAlignment="Center" Margin="10,0,0,0" />
+            <Border Grid.Column="2" CornerRadius="10" Padding="8,2,8,2" Margin="9,0,0,0"
+                    VerticalAlignment="Center"
+                    Background="{ThemeResource ControlFillColorSecondaryBrush}">
+                <TextBlock Text="WinUI" FontSize="11"
+                           Foreground="{ThemeResource TextFillColorTertiaryBrush}" />
+            </Border>
+        </Grid>
+
+        <ScrollViewer Grid.Row="1" HorizontalScrollMode="Disabled"
+                      HorizontalScrollBarVisibility="Disabled" VerticalScrollBarVisibility="Auto">
+            <StackPanel MaxWidth="{StaticResource PageMaxWidth}" Margin="28,8,28,28"
+                        HorizontalAlignment="Stretch">
+
+                <!-- 页眉 -->
+                <Grid ColumnDefinitions="Auto,*" Margin="0,0,0,18">
+                    <Border Width="36" Height="36" CornerRadius="9" VerticalAlignment="Center"
+                            Background="{ThemeResource AccentFillColorDefaultBrush}">
+                        <FontIcon Glyph="&#xE722;" FontSize="16"
+                                  Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
+                    </Border>
+                    <StackPanel Grid.Column="1" Margin="14,0,0,0" VerticalAlignment="Center" Spacing="1">
+                        <TextBlock Text="窗口足迹" Style="{StaticResource ChronicleTitleStyle}" />
+                        <TextBlock Text="本机工作现场定时记录器"
+                                   Style="{StaticResource ChronicleCaptionStyle}" />
+                    </StackPanel>
+                </Grid>
+
+                <!-- 状态与主要操作 -->
+                <Border Style="{StaticResource ChronicleCardStyle}" Margin="0,0,0,12">
+                    <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+                        <Ellipse Width="10" Height="10" VerticalAlignment="Center"
+                                 Fill="{x:Bind ViewModel.StatusBrush, Mode=OneWay}" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                            <TextBlock Text="{x:Bind ViewModel.StatusTitle, Mode=OneWay}"
+                                       FontSize="18" FontWeight="SemiBold"
+                                       Foreground="{ThemeResource TextFillColorPrimaryBrush}"
+                                       TextTrimming="CharacterEllipsis" />
+                            <TextBlock Text="{x:Bind ViewModel.StatusDetail, Mode=OneWay}"
+                                       Style="{StaticResource ChronicleSecondaryCaptionStyle}" />
+                        </StackPanel>
+                        <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8"
+                                    VerticalAlignment="Center">
+                            <Button x:Name="CaptureNowButton" Height="36" MinWidth="128"
+                                    Style="{StaticResource AccentButtonStyle}"
+                                    IsEnabled="{x:Bind ViewModel.CanCaptureNow, Mode=OneWay}"
+                                    AutomationProperties.Name="立即记录当前桌面与窗口"
+                                    Click="CaptureNowButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE722;" FontSize="14" />
+                                    <TextBlock Text="立即记录" />
+                                </StackPanel>
+                            </Button>
+                            <Button Height="36" MinWidth="96" Click="PauseButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon FontSize="14"
+                                              Glyph="{x:Bind ViewModel.PauseGlyph, Mode=OneWay}" />
+                                    <TextBlock Text="{x:Bind ViewModel.PauseLabel, Mode=OneWay}" />
+                                </StackPanel>
+                            </Button>
+                        </StackPanel>
+                    </Grid>
+                </Border>
+
+                <!-- 指标 -->
+                <Grid ColumnDefinitions="*,*,*,*" ColumnSpacing="10" Margin="0,0,0,22">
+                    <Border Style="{StaticResource ChronicleCardStyle}" Padding="16,14,16,14">
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE823;" Style="{StaticResource ChronicleMetricIconStyle}" />
+                                <TextBlock Text="最近记录"
+                                           Style="{StaticResource ChronicleSecondaryCaptionStyle}" />
+                            </StackPanel>
+                            <TextBlock Text="{x:Bind ViewModel.LastCapture, Mode=OneWay}"
+                                       Style="{StaticResource ChronicleMetricValueStyle}" />
+                            <TextBlock Text="本机时间" Style="{StaticResource ChronicleCaptionStyle}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="1" Style="{StaticResource ChronicleCardStyle}" Padding="16,14,16,14">
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE737;" Style="{StaticResource ChronicleMetricIconStyle}" />
+                                <TextBlock Text="窗口"
+                                           Style="{StaticResource ChronicleSecondaryCaptionStyle}" />
+                            </StackPanel>
+                            <TextBlock Text="{x:Bind ViewModel.WindowCount, Mode=OneWay}"
+                                       Style="{StaticResource ChronicleMetricValueStyle}" />
+                            <TextBlock Text="可见顶层窗口" Style="{StaticResource ChronicleCaptionStyle}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="2" Style="{StaticResource ChronicleCardStyle}" Padding="16,14,16,14">
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xEB9F;" Style="{StaticResource ChronicleMetricIconStyle}" />
+                                <TextBlock Text="截图"
+                                           Style="{StaticResource ChronicleSecondaryCaptionStyle}" />
+                            </StackPanel>
+                            <TextBlock Text="{x:Bind ViewModel.ScreenshotCount, Mode=OneWay}"
+                                       Style="{StaticResource ChronicleMetricValueStyle}" />
+                            <TextBlock Text="含一张全桌面" Style="{StaticResource ChronicleCaptionStyle}" />
+                        </StackPanel>
+                    </Border>
+                    <Border Grid.Column="3" Style="{StaticResource ChronicleCardStyle}" Padding="16,14,16,14">
+                        <StackPanel Spacing="6">
+                            <StackPanel Orientation="Horizontal" Spacing="8">
+                                <FontIcon Glyph="&#xE8B7;" Style="{StaticResource ChronicleMetricIconStyle}" />
+                                <TextBlock Text="Explorer Tab"
+                                           Style="{StaticResource ChronicleSecondaryCaptionStyle}" />
+                            </StackPanel>
+                            <TextBlock Text="{x:Bind ViewModel.ExplorerTabCount, Mode=OneWay}"
+                                       Style="{StaticResource ChronicleMetricValueStyle}" />
+                            <TextBlock Text="所有标签路径" Style="{StaticResource ChronicleCaptionStyle}" />
+                        </StackPanel>
+                    </Border>
+                </Grid>
+
+                <!-- 设置 -->
+                <TextBlock Text="记录设置" Style="{StaticResource ChronicleSectionHeaderStyle}" />
+                <StackPanel Spacing="4" Margin="0,0,0,22">
+                    <Border Style="{StaticResource ChronicleSettingRowStyle}">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="16">
+                            <FontIcon Glyph="&#xE916;" Style="{StaticResource ChronicleSettingIconStyle}" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock Text="记录频率" Style="{StaticResource ChronicleBodyStyle}" />
+                                <TextBlock Text="每隔多久保存一次当前工作现场"
+                                           Style="{StaticResource ChronicleCaptionStyle}" />
+                            </StackPanel>
+                            <NumberBox Grid.Column="2" Width="112" VerticalAlignment="Center"
+                                       Minimum="1" Maximum="1440" SmallChange="1" LargeChange="5"
+                                       SpinButtonPlacementMode="Compact"
+                                       AutomationProperties.Name="记录频率（分钟）"
+                                       Value="{x:Bind ViewModel.IntervalMinutes, Mode=TwoWay}" />
+                            <TextBlock Grid.Column="3" Text="分钟" VerticalAlignment="Center"
+                                       Style="{StaticResource ChronicleBodyStyle}" Margin="-8,0,0,0" />
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource ChronicleSettingRowStyle}">
+                        <Grid ColumnDefinitions="Auto,*,Auto,Auto" ColumnSpacing="16">
+                            <FontIcon Glyph="&#xE74D;" Style="{StaticResource ChronicleSettingIconStyle}" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock Text="自动清理" Style="{StaticResource ChronicleBodyStyle}" />
+                                <TextBlock Text="超出保留期的记录会在下次记录后删除，0 表示永久保留"
+                                           Style="{StaticResource ChronicleCaptionStyle}" />
+                            </StackPanel>
+                            <NumberBox Grid.Column="2" Width="112" VerticalAlignment="Center"
+                                       Minimum="0" Maximum="3650" SmallChange="1" LargeChange="7"
+                                       SpinButtonPlacementMode="Compact"
+                                       AutomationProperties.Name="历史保留天数"
+                                       Value="{x:Bind ViewModel.RetentionDays, Mode=TwoWay}" />
+                            <TextBlock Grid.Column="3" Text="天" VerticalAlignment="Center"
+                                       Style="{StaticResource ChronicleBodyStyle}" Margin="-8,0,0,0" />
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource ChronicleSettingRowStyle}">
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="16">
+                            <FontIcon Glyph="&#xE7E8;" Style="{StaticResource ChronicleSettingIconStyle}" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock Text="登录后自动启动" Style="{StaticResource ChronicleBodyStyle}" />
+                                <TextBlock Text="开机登录 Windows 后在后台继续记录"
+                                           Style="{StaticResource ChronicleCaptionStyle}" />
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="2" VerticalAlignment="Center" MinWidth="0"
+                                          OnContent="" OffContent=""
+                                          AutomationProperties.Name="登录后自动启动"
+                                          IsOn="{x:Bind ViewModel.AutoStartEnabled, Mode=TwoWay}" />
+                        </Grid>
+                    </Border>
+
+                    <Border Style="{StaticResource ChronicleSettingRowStyle}">
+                        <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="16">
+                            <FontIcon Glyph="&#xEA18;" Style="{StaticResource ChronicleSettingIconStyle}" />
+                            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+                                <TextBlock Text="阻止关机、重启和注销"
+                                           Style="{StaticResource ChronicleBodyStyle}" />
+                                <TextBlock Text="只能拒绝普通的会话结束请求，无法阻止强制关机"
+                                           Style="{StaticResource ChronicleCaptionStyle}" />
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="2" VerticalAlignment="Center" MinWidth="0"
+                                          OnContent="" OffContent=""
+                                          AutomationProperties.Name="阻止关机、重启和注销"
+                                          IsOn="{x:Bind ViewModel.BlockEndSession, Mode=TwoWay}" />
+                        </Grid>
+                    </Border>
+                </StackPanel>
+
+                <!-- 存储 -->
+                <TextBlock Text="记录保存位置" Style="{StaticResource ChronicleSectionHeaderStyle}" />
+                <Border Style="{StaticResource ChronicleCardStyle}" Margin="0,0,0,16">
+                    <StackPanel Spacing="12">
+                        <TextBlock Text="所有截图与结构化数据只写入本机，不会上传任何位置。"
+                                   Style="{StaticResource ChronicleCaptionStyle}" />
+                        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+                            <TextBox IsReadOnly="True" TextWrapping="NoWrap" VerticalAlignment="Center"
+                                     AutomationProperties.Name="记录保存位置"
+                                     Text="{x:Bind ViewModel.RecordsPath, Mode=OneWay}" />
+                            <Button Grid.Column="1" Height="32" Click="OpenRecordsButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE838;" FontSize="14" />
+                                    <TextBlock Text="打开目录" />
+                                </StackPanel>
+                            </Button>
+                            <Button Grid.Column="2" Height="32" Click="PreviewButton_Click">
+                                <StackPanel Orientation="Horizontal" Spacing="8">
+                                    <FontIcon Glyph="&#xE890;" FontSize="14" />
+                                    <TextBlock Text="浏览记录" />
+                                </StackPanel>
+                            </Button>
+                        </Grid>
+                    </StackPanel>
+                </Border>
+
+                <TextBlock Text="每次记录包含 desktop-full.jpg、snapshot.json、windows.txt 与逐窗口截图。"
+                           Style="{StaticResource ChronicleCaptionStyle}" TextWrapping="Wrap" />
+            </StackPanel>
+        </ScrollViewer>
+
+        <!-- 提示条浮在内容之上，不占据版面 -->
+        <InfoBar Grid.Row="1" VerticalAlignment="Bottom" HorizontalAlignment="Stretch"
+                 MaxWidth="{StaticResource PageMaxWidth}" Margin="28,0,28,20"
+                 IsOpen="{x:Bind ViewModel.MessageOpen, Mode=TwoWay}"
+                 Message="{x:Bind ViewModel.MessageText, Mode=OneWay}"
+                 Severity="{x:Bind ViewModel.MessageSeverity, Mode=OneWay}" />
+    </Grid>
 </Window>

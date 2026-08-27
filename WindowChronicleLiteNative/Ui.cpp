@@ -1,4 +1,6 @@
 #include "WindowChronicleLite.h"
+#include "Theme.h"
+#include "UiShared.h"
 
 #include <commctrl.h>
 #include <gdiplus.h>
@@ -8,9 +10,10 @@
 #include <algorithm>
 #include <exception>
 #include <memory>
-#include <mutex>
 #include <sstream>
+#include <string>
 #include <thread>
+#include <vector>
 
 #ifdef max
 #undef max
@@ -20,174 +23,186 @@
 #endif
 
 using namespace Chronicle;
+using namespace Chronicle::Ui;
 using namespace Gdiplus;
 
 namespace
 {
     constexpr wchar_t MainClassName[] = L"WindowChronicleLiteNativeWindow";
-    constexpr wchar_t PreviewClassName[] = L"WindowChronicleLitePreviewWindow";
 
     constexpr UINT CaptureDoneMessage = WM_APP + 1;
     constexpr UINT CaptureFailedMessage = WM_APP + 2;
     constexpr UINT ShowRecoveryMessage = WM_APP + 3;
+    constexpr UINT EditKeyMessage = WM_APP + 4;
 
     constexpr UINT_PTR CaptureTimer = 1;
     constexpr UINT_PTR SmokeTimer = 2;
+    constexpr UINT_PTR TickTimer = 3;
 
-    constexpr int IdCapture = 100;
-    constexpr int IdPause = 101;
-    constexpr int IdOpen = 102;
-    constexpr int IdPreview = 103;
-    constexpr int IdInterval = 104;
-    constexpr int IdRetention = 105;
-    constexpr int IdStartup = 106;
-    constexpr int IdBlockEndSession = 107;
+    // 可交互元素。数值同时用作焦点序号的标识。
+    enum Item
+    {
+        ItemNone = 0,
+        ItemCapture,
+        ItemPause,
+        ItemInterval,
+        ItemRetention,
+        ItemStartup,
+        ItemBlockEndSession,
+        ItemOpen,
+        ItemPreview,
+        ItemScrollThumb
+    };
 
-    constexpr int IdPreviewCombo = 200;
-    constexpr int IdPreviewDetails = 201;
-    constexpr int IdPreviewOpen = 202;
-    constexpr int IdPreviewWindowList = 203;
-    constexpr int IdPreviewOriginal = 204;
+    const Item FocusOrder[] = {
+        ItemCapture, ItemPause, ItemInterval, ItemRetention,
+        ItemStartup, ItemBlockEndSession, ItemOpen, ItemPreview
+    };
 
-    constexpr COLORREF MainBackground = RGB(24, 24, 27);
-    constexpr COLORREF PanelBackground = RGB(34, 34, 38);
-    constexpr COLORREF InputBackground = RGB(45, 45, 50);
-    constexpr COLORREF PrimaryText = RGB(244, 244, 245);
-    constexpr COLORREF SecondaryText = RGB(166, 166, 174);
-    constexpr COLORREF AccentBlue = RGB(62, 149, 245);
-    constexpr COLORREF StatusGreen = RGB(86, 201, 116);
+    enum class RunState
+    {
+        Running,
+        Capturing,
+        Paused,
+        Failed
+    };
+
+    struct ButtonBox
+    {
+        RECT bounds{};
+        RECT icon{};
+        RECT text{};
+        std::wstring label;
+        Glyph glyph = Glyph::None;
+        bool accent = false;
+        bool enabled = true;
+    };
+
+    struct MetricBox
+    {
+        RECT bounds{};
+        RECT icon{};
+        RECT label{};
+        RECT value{};
+        RECT hint{};
+    };
+
+    struct SettingRow
+    {
+        RECT bounds{};
+        RECT icon{};
+        RECT title{};
+        RECT subtitle{};
+        RECT control{};   // 输入框外框或开关轨道
+        RECT suffix{};    // “分钟”“天”等单位文字
+    };
+
+    struct Layout
+    {
+        RECT headerMark{};
+        RECT headerTitle{};
+        RECT headerSubtitle{};
+
+        RECT statusCard{};
+        RECT statusDot{};
+        RECT statusTitle{};
+        RECT statusDetail{};
+        ButtonBox capture;
+        ButtonBox pause;
+
+        MetricBox metrics[4]{};
+
+        RECT settingsHeading{};
+        SettingRow rows[4]{};
+
+        RECT storageHeading{};
+        RECT storageCard{};
+        RECT storageTitle{};
+        RECT pathBox{};
+        ButtonBox open;
+        ButtonBox preview;
+
+        RECT footer{};
+
+        RECT scrollTrack{};
+        RECT scrollThumb{};
+        bool scrollVisible = false;
+
+        int contentHeight = 0;
+    };
 
     struct AppState
     {
         HWND window = nullptr;
-        HWND title = nullptr;
-        HWND status = nullptr;
-        HWND statusDetail = nullptr;
-        HWND capture = nullptr;
-        HWND pause = nullptr;
-        HWND open = nullptr;
-        HWND preview = nullptr;
-        HWND settingsTitle = nullptr;
-        HWND intervalLabel = nullptr;
         HWND interval = nullptr;
-        HWND intervalSuffix = nullptr;
-        HWND retentionLabel = nullptr;
         HWND retention = nullptr;
-        HWND retentionSuffix = nullptr;
-        HWND startup = nullptr;
-        HWND blockEndSession = nullptr;
-        HWND pathLabel = nullptr;
         HWND path = nullptr;
-        HFONT normalFont = nullptr;
-        HFONT titleFont = nullptr;
-        HFONT metricFont = nullptr;
-        HBRUSH windowBrush = nullptr;
-        HBRUSH panelBrush = nullptr;
+
+        Metrics metrics;
         HBRUSH inputBrush = nullptr;
+        COLORREF inputBrushColor = CLR_INVALID;
+
+        Layout layout;
+        Item hot = ItemNone;
+        Item pressed = ItemNone;
+        Item focus = ItemNone;
+
+        int scrollY = 0;
+        int viewportHeight = 0;
+        bool draggingScroll = false;
+        int dragOrigin = 0;
+        int dragScrollOrigin = 0;
+
         Settings settings;
         SessionInfo session;
         std::wstring recordsRoot;
         std::wstring lastSnapshot;
+        std::wstring statusTitle;
+        std::wstring statusDetail;
+        std::wstring metricValues[4];
+
+        RunState state = RunState::Running;
         std::atomic<bool> captureRunning{ false };
         bool paused = false;
+        bool startupEnabled = false;
         bool normalMode = true;
         bool shutdownSmoke = false;
         bool previewSmoke = false;
         bool cleanExitWritten = false;
-    };
-
-    struct PreviewTabInfo
-    {
-        std::wstring displayName;
-        std::wstring location;
-        std::wstring locationKind;
-        bool selected = false;
-    };
-
-    struct PreviewWindowInfo
-    {
-        int index = 0;
-        int processId = 0;
-        std::wstring title;
-        std::wstring processName;
-        std::wstring processCommandLine;
-        std::wstring windowClass;
-        std::wstring screenshotFile;
-        std::wstring screenshotStatus;
-        bool minimized = false;
-        RectRecord bounds;
-        std::vector<PreviewTabInfo> explorerTabs;
-    };
-
-    struct PreviewRecordInfo
-    {
-        std::wstring capturedAt;
-        std::wstring desktopScreenshot;
-        std::vector<PreviewWindowInfo> windows;
-    };
-
-    struct PreviewState
-    {
-        HWND window = nullptr;
-        HWND warning = nullptr;
-        HWND combo = nullptr;
-        HWND summary = nullptr;
-        HWND windowHeader = nullptr;
-        HWND windowList = nullptr;
-        HWND imageHeader = nullptr;
-        HWND detailsHeader = nullptr;
-        HWND details = nullptr;
-        HWND open = nullptr;
-        HWND openOriginal = nullptr;
-        std::vector<HistoryEntry> entries;
-        PreviewRecordInfo record;
-        std::wstring selectedDirectory;
-        std::wstring currentImagePath;
-        std::unique_ptr<Image> image;
-        RECT imageArea{};
-        int selectedWindow = -1;
-        bool recovery = false;
+        ULONGLONG nextCaptureTick = 0;
     };
 
     AppState g_app;
-    HWND g_previewWindow = nullptr;
     ULONG_PTR g_gdiplusToken = 0;
+    WNDPROC g_editBaseProc = nullptr;
 
-    void SetControlFont(HWND control, HFONT font)
+    // ------------------------------------------------------------------
+    // 小工具
+    // ------------------------------------------------------------------
+    int Sc(int dip) { return g_app.metrics.Scale(dip); }
+
+    RECT MakeRect(int left, int top, int width, int height)
     {
-        if (control != nullptr && font != nullptr)
-            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        return RECT{ left, top, left + width, top + height };
     }
 
-    HWND MakeControl(
-        DWORD exStyle,
-        const wchar_t* className,
-        const wchar_t* text,
-        DWORD style,
-        int id,
-        HWND parent,
-        HFONT font)
+    bool Contains(const RECT& bounds, POINT point)
     {
-        HWND control = CreateWindowExW(
-            exStyle,
-            className,
-            text,
-            WS_CHILD | WS_VISIBLE | style,
-            0,
-            0,
-            0,
-            0,
-            parent,
-            reinterpret_cast<HMENU>(static_cast<INT_PTR>(id)),
-            GetModuleHandleW(nullptr),
-            nullptr);
-        SetControlFont(control, font);
-        return control;
+        return point.x >= bounds.left && point.x < bounds.right &&
+            point.y >= bounds.top && point.y < bounds.bottom;
+    }
+
+    RectF ToRectF(const RECT& bounds)
+    {
+        return RectF(static_cast<float>(bounds.left), static_cast<float>(bounds.top),
+            static_cast<float>(bounds.right - bounds.left), static_cast<float>(bounds.bottom - bounds.top));
     }
 
     std::wstring GetControlText(HWND control)
     {
         const int length = GetWindowTextLengthW(control);
+        if (length <= 0)
+            return L"";
         std::wstring value(static_cast<size_t>(length) + 1, L'\0');
         GetWindowTextW(control, value.data(), length + 1);
         value.resize(static_cast<size_t>(length));
@@ -199,9 +214,9 @@ namespace
         const std::wstring text = GetControlText(edit);
         wchar_t* end = nullptr;
         const long parsed = wcstol(text.c_str(), &end, 10);
-        if (end == text.c_str() || *end != L'\0')
+        if (text.empty() || end == text.c_str() || *end != L'\0')
             return fallback;
-        return static_cast<int>(std::max<long>(minimum, std::min<long>(maximum, parsed)));
+        return static_cast<int>((std::max<long>)(minimum, (std::min<long>)(maximum, parsed)));
     }
 
     void WriteNumber(HWND edit, int value)
@@ -217,52 +232,111 @@ namespace
         return position == std::wstring::npos ? path : path.substr(position + 1);
     }
 
-    void UpdateRecentSummary(const CaptureResult* result = nullptr)
+    std::wstring FormatCountdown(ULONGLONG targetTick)
+    {
+        const ULONGLONG now = GetTickCount64();
+        if (targetTick <= now)
+            return L"即将开始";
+        const unsigned long long remaining = (targetTick - now + 999) / 1000;
+        const unsigned long long minutes = remaining / 60;
+        const unsigned long long seconds = remaining % 60;
+        wchar_t text[64]{};
+        if (minutes > 0)
+            _snwprintf_s(text, _TRUNCATE, L"%llu 分 %02llu 秒后", minutes, seconds);
+        else
+            _snwprintf_s(text, _TRUNCATE, L"%llu 秒后", seconds);
+        return text;
+    }
+
+    // ------------------------------------------------------------------
+    // 状态文案
+    // ------------------------------------------------------------------
+    COLORREF StateColor(const Palette& palette)
+    {
+        switch (g_app.state)
+        {
+        case RunState::Capturing: return palette.accent;
+        case RunState::Paused:    return palette.caution;
+        case RunState::Failed:    return palette.critical;
+        case RunState::Running:   break;
+        }
+        return palette.success;
+    }
+
+    void RefreshStatusText()
+    {
+        switch (g_app.state)
+        {
+        case RunState::Capturing:
+            g_app.statusTitle = L"正在记录";
+            g_app.statusDetail = L"正在保存当前桌面、窗口与资源管理器标签";
+            return;
+        case RunState::Paused:
+            g_app.statusTitle = L"已暂停";
+            g_app.statusDetail = L"定时记录已停止，随时可以继续";
+            return;
+        case RunState::Failed:
+            g_app.statusTitle = L"上次记录失败";
+            // 详情由失败回调写入，这里不覆盖。
+            return;
+        case RunState::Running:
+            break;
+        }
+
+        g_app.statusTitle = L"记录中";
+        std::wstring detail = L"每 " + std::to_wstring(g_app.settings.intervalMinutes) + L" 分钟自动保存";
+        if (g_app.nextCaptureTick != 0)
+            detail += L"  ·  下次 " + FormatCountdown(g_app.nextCaptureTick);
+        g_app.statusDetail = detail;
+    }
+
+    void SetState(RunState state)
+    {
+        g_app.state = state;
+        RefreshStatusText();
+    }
+
+    void SetCaptureTimer()
+    {
+        KillTimer(g_app.window, CaptureTimer);
+        g_app.nextCaptureTick = 0;
+        if (!g_app.paused && g_app.normalMode)
+        {
+            const UINT milliseconds = static_cast<UINT>(g_app.settings.intervalMinutes) * 60U * 1000U;
+            SetTimer(g_app.window, CaptureTimer, milliseconds, nullptr);
+            g_app.nextCaptureTick = GetTickCount64() + milliseconds;
+        }
+    }
+
+    void UpdateMetrics(const CaptureResult* result)
     {
         if (result != nullptr)
         {
             g_app.lastSnapshot = result->directoryPath;
-            std::wstring summary = L"最近记录  " + LastPart(result->directoryPath)
-                + L"  ·  " + std::to_wstring(result->windowCount) + L" 窗口"
-                + L"  ·  " + std::to_wstring(result->screenshotCount) + L" 截图"
-                + L"  ·  " + std::to_wstring(result->explorerTabCount) + L" Tab";
-            if (!result->warnings.empty())
-                summary += L"  ·  " + std::to_wstring(result->warnings.size()) + L" 项读取受限";
-            SetWindowTextW(g_app.statusDetail, summary.c_str());
+            g_app.metricValues[0] = FormatSnapshotTime(result->directoryPath, false);
+            g_app.metricValues[1] = std::to_wstring(result->windowCount);
+            g_app.metricValues[2] = std::to_wstring(result->screenshotCount);
+            g_app.metricValues[3] = std::to_wstring(result->explorerTabCount);
             return;
         }
 
         const auto history = ListHistory(g_app.recordsRoot, 1);
         if (history.empty())
         {
-            SetWindowTextW(g_app.statusDetail, L"尚无记录，启动后会立即保存一次当前工作现场");
+            g_app.metricValues[0] = L"尚无";
+            g_app.metricValues[1] = L"—";
+            g_app.metricValues[2] = L"—";
+            g_app.metricValues[3] = L"—";
             return;
         }
 
+        // 没有本次结果时，从最近一条记录的 snapshot.json 回填，指标卡不留空。
         g_app.lastSnapshot = history.front().directoryPath;
-        SetWindowTextW(g_app.statusDetail, (L"最近记录  " + history.front().displayName).c_str());
-    }
-
-    void SetCaptureTimer()
-    {
-        KillTimer(g_app.window, CaptureTimer);
-        if (!g_app.paused && g_app.normalMode)
-        {
-            const UINT milliseconds = static_cast<UINT>(g_app.settings.intervalMinutes) * 60U * 1000U;
-            SetTimer(g_app.window, CaptureTimer, milliseconds, nullptr);
-        }
-    }
-
-    void SetCapturingUi(bool capturing)
-    {
-        EnableWindow(g_app.capture, !capturing && !g_app.paused);
-        SetWindowTextW(g_app.status, capturing ? L"● 正在记录" : (g_app.paused ? L"● 已暂停" : L"● 运行中"));
-        if (capturing)
-            SetWindowTextW(g_app.statusDetail, L"正在保存当前工作现场…");
-        else if (g_app.paused)
-            SetWindowTextW(g_app.statusDetail, L"定时记录已暂停");
-        else if (GetWindowTextLengthW(g_app.statusDetail) == 0)
-            SetWindowTextW(g_app.statusDetail, (L"每 " + std::to_wstring(g_app.settings.intervalMinutes) + L" 分钟自动记录").c_str());
+        g_app.metricValues[0] = FormatSnapshotTime(history.front().directoryPath, false);
+        const SnapshotCounts counts = ReadSnapshotCounts(history.front().directoryPath);
+        g_app.metricValues[1] = counts.valid ? std::to_wstring(counts.windows) : L"—";
+        g_app.metricValues[2] = counts.valid ? std::to_wstring(counts.screenshots) : L"—";
+        g_app.metricValues[3] = counts.valid ? std::to_wstring(counts.explorerTabs) : L"—";
     }
 
     void RequestCapture()
@@ -270,7 +344,9 @@ namespace
         if (g_app.paused || g_app.captureRunning.exchange(true))
             return;
 
-        SetCapturingUi(true);
+        SetState(RunState::Capturing);
+        InvalidateRect(g_app.window, nullptr, FALSE);
+
         const HWND target = g_app.window;
         const std::wstring root = g_app.recordsRoot;
         const bool updateState = g_app.normalMode;
@@ -287,12 +363,12 @@ namespace
             }
             catch (const std::exception& error)
             {
-                auto message = std::make_unique<std::wstring>(L"记录失败：" + FromUtf8(error.what()));
+                auto message = std::make_unique<std::wstring>(FromUtf8(error.what()));
                 PostMessageW(target, CaptureFailedMessage, 0, reinterpret_cast<LPARAM>(message.release()));
             }
             catch (...)
             {
-                auto message = std::make_unique<std::wstring>(L"记录失败：未知错误");
+                auto message = std::make_unique<std::wstring>(L"未知错误");
                 PostMessageW(target, CaptureFailedMessage, 0, reinterpret_cast<LPARAM>(message.release()));
             }
         }).detach();
@@ -302,621 +378,589 @@ namespace
     {
         ShutdownBlockReasonDestroy(g_app.window);
         if (g_app.settings.blockEndSession)
-            ShutdownBlockReasonCreate(g_app.window, L"窗口足迹正在保护当前工作现场。请先关闭此开关。 ");
+            ShutdownBlockReasonCreate(g_app.window, L"窗口足迹正在保护当前工作现场。请先在应用中关闭此开关。");
     }
 
-    bool ParseJsonString(const std::wstring& json, size_t& position, std::wstring& value)
+    // ------------------------------------------------------------------
+    // 布局
+    // ------------------------------------------------------------------
+    void LayoutButton(HDC dc, ButtonBox& button, int left, int top, int height, int minimumWidth)
     {
-        value.clear();
-        if (position >= json.size() || json[position] != L'"')
-            return false;
-        ++position;
-        while (position < json.size())
+        const int iconSize = Sc(16);
+        const int gap = button.glyph == Glyph::None ? 0 : Sc(8);
+        const int padding = Sc(16);
+        const SIZE textSize = MeasureLabel(dc, button.label, g_app.metrics.Font(TextStyle::Body));
+        const int contentWidth = iconSize * (button.glyph == Glyph::None ? 0 : 1) + gap + textSize.cx;
+        const int width = (std::max)(minimumWidth, contentWidth + padding * 2);
+
+        button.bounds = MakeRect(left, top, width, height);
+        const int contentLeft = left + (width - contentWidth) / 2;
+        const int centerY = top + height / 2;
+        button.icon = button.glyph == Glyph::None
+            ? RECT{ 0, 0, 0, 0 }
+            : MakeRect(contentLeft, centerY - iconSize / 2, iconSize, iconSize);
+        const int textLeft = contentLeft + (button.glyph == Glyph::None ? 0 : iconSize + gap);
+        button.text = RECT{ textLeft, top, textLeft + textSize.cx, top + height };
+    }
+
+    int ButtonWidth(HDC dc, const ButtonBox& button, int minimumWidth)
+    {
+        const int iconSize = button.glyph == Glyph::None ? 0 : Sc(16);
+        const int gap = button.glyph == Glyph::None ? 0 : Sc(8);
+        const SIZE textSize = MeasureLabel(dc, button.label, g_app.metrics.Font(TextStyle::Body));
+        return (std::max)(minimumWidth, iconSize + gap + static_cast<int>(textSize.cx) + Sc(32));
+    }
+
+    void LayoutSettingRow(HDC dc, SettingRow& row, int left, int top, int width, int height,
+        const std::wstring& suffix, int controlWidth)
+    {
+        row.bounds = MakeRect(left, top, width, height);
+        const int padding = Sc(16);
+        const int iconSize = Sc(20);
+        row.icon = MakeRect(left + padding, top + (height - iconSize) / 2, iconSize, iconSize);
+
+        const int textLeft = row.icon.right + Sc(16);
+        const int controlRight = left + width - padding;
+        int suffixWidth = 0;
+        if (!suffix.empty())
+            suffixWidth = MeasureLabel(dc, suffix, g_app.metrics.Font(TextStyle::Body)).cx + Sc(8);
+
+        row.suffix = RECT{ controlRight - suffixWidth + Sc(8), top, controlRight, top + height };
+        const int controlLeft = controlRight - suffixWidth - controlWidth;
+        row.control = MakeRect(controlLeft, top + (height - Sc(32)) / 2, controlWidth, Sc(32));
+
+        const int textRight = controlLeft - Sc(16);
+        const int titleHeight = Sc(20);
+        const int subtitleHeight = Sc(18);
+        const int block = titleHeight + subtitleHeight;
+        const int textTop = top + (height - block) / 2;
+        row.title = RECT{ textLeft, textTop, textRight, textTop + titleHeight };
+        row.subtitle = RECT{ textLeft, textTop + titleHeight, textRight, textTop + block };
+    }
+
+    void PositionEdit(HWND edit, const RECT& box)
+    {
+        if (edit == nullptr)
+            return;
+        // 输入框外框由父窗口绘制，EDIT 内缩后圆角才不会被方形背景切掉。
+        const int insetX = Sc(10);
+        const int insetY = Sc(6);
+        const int width = box.right - box.left - insetX * 2;
+        const int height = box.bottom - box.top - insetY * 2;
+        if (width <= 0 || height <= 0 || box.bottom < 0 || box.top > g_app.viewportHeight)
         {
-            wchar_t ch = json[position++];
-            if (ch == L'"')
-                return true;
-            if (ch != L'\\')
-            {
-                value.push_back(ch);
-                continue;
-            }
-            if (position >= json.size())
-                return false;
-            const wchar_t escaped = json[position++];
-            switch (escaped)
-            {
-            case L'"': value.push_back(L'"'); break;
-            case L'\\': value.push_back(L'\\'); break;
-            case L'/': value.push_back(L'/'); break;
-            case L'b': value.push_back(L'\b'); break;
-            case L'f': value.push_back(L'\f'); break;
-            case L'n': value.push_back(L'\n'); break;
-            case L'r': value.push_back(L'\r'); break;
-            case L't': value.push_back(L'\t'); break;
-            case L'u':
-            {
-                if (position + 4 > json.size()) return false;
-                unsigned code = 0;
-                for (int index = 0; index < 4; ++index)
-                {
-                    const wchar_t digit = json[position++];
-                    code <<= 4;
-                    if (digit >= L'0' && digit <= L'9') code += digit - L'0';
-                    else if (digit >= L'a' && digit <= L'f') code += digit - L'a' + 10;
-                    else if (digit >= L'A' && digit <= L'F') code += digit - L'A' + 10;
-                    else return false;
-                }
-                value.push_back(static_cast<wchar_t>(code));
-                break;
-            }
-            default: value.push_back(escaped); break;
-            }
+            MoveWindow(edit, -32000, -32000, 10, 10, FALSE);
+            return;
         }
-        return false;
+        MoveWindow(edit, box.left + insetX, box.top + insetY, width, height, TRUE);
     }
 
-    size_t FindJsonValue(const std::wstring& json, const std::wstring& key)
+    void RebuildLayout()
     {
-        int objectDepth = 0;
-        int arrayDepth = 0;
-        size_t position = 0;
-        while (position < json.size())
-        {
-            const wchar_t ch = json[position];
-            if (ch == L'{') { ++objectDepth; ++position; continue; }
-            if (ch == L'}') { --objectDepth; ++position; continue; }
-            if (ch == L'[') { ++arrayDepth; ++position; continue; }
-            if (ch == L']') { --arrayDepth; ++position; continue; }
-            if (ch != L'"') { ++position; continue; }
+        RECT client{};
+        GetClientRect(g_app.window, &client);
+        const int clientWidth = client.right - client.left;
+        g_app.viewportHeight = client.bottom - client.top;
 
-            std::wstring token;
-            if (!ParseJsonString(json, position, token))
-                return std::wstring::npos;
-            size_t after = position;
-            while (after < json.size() && iswspace(json[after])) ++after;
-            if (objectDepth == 1 && arrayDepth == 0 && token == key && after < json.size() && json[after] == L':')
-            {
-                ++after;
-                while (after < json.size() && iswspace(json[after])) ++after;
-                return after;
-            }
+        HDC dc = GetDC(g_app.window);
+        Layout& layout = g_app.layout;
+
+        const int pad = Sc(28);
+        const int gutter = Sc(12);
+        const int contentWidth = (std::max)(Sc(320), clientWidth - pad * 2 - Sc(10));
+        const int left = pad;
+        int y = -g_app.scrollY + Sc(24);
+
+        // 页眉 -----------------------------------------------------------
+        const int markSize = Sc(36);
+        layout.headerMark = MakeRect(left, y, markSize, markSize);
+        layout.headerTitle = RECT{ left + markSize + Sc(14), y - Sc(1),
+            left + contentWidth, y + Sc(21) };
+        layout.headerSubtitle = RECT{ left + markSize + Sc(14), y + Sc(20),
+            left + contentWidth, y + markSize + Sc(2) };
+        y += markSize + Sc(18);
+
+        // 状态卡 ---------------------------------------------------------
+        const int statusHeight = Sc(88);
+        layout.statusCard = MakeRect(left, y, contentWidth, statusHeight);
+        const int dotSize = Sc(10);
+        layout.statusDot = MakeRect(left + Sc(22), y + Sc(28), dotSize, dotSize);
+
+        layout.capture.label = L"立即记录";
+        layout.capture.glyph = Glyph::Camera;
+        layout.capture.accent = true;
+        layout.capture.enabled = g_app.state != RunState::Capturing && !g_app.paused;
+        layout.pause.label = g_app.paused ? L"继续" : L"暂停";
+        layout.pause.glyph = g_app.paused ? Glyph::Play : Glyph::Pause;
+        layout.pause.accent = false;
+        layout.pause.enabled = true;
+
+        const int buttonHeight = Sc(36);
+        const int pauseWidth = ButtonWidth(dc, layout.pause, Sc(92));
+        const int captureWidth = ButtonWidth(dc, layout.capture, Sc(124));
+        const int buttonTop = y + (statusHeight - buttonHeight) / 2;
+        const int buttonsRight = left + contentWidth - Sc(20);
+        LayoutButton(dc, layout.pause, buttonsRight - pauseWidth, buttonTop, buttonHeight, pauseWidth);
+        LayoutButton(dc, layout.capture, buttonsRight - pauseWidth - Sc(8) - captureWidth, buttonTop,
+            buttonHeight, captureWidth);
+
+        const int statusTextLeft = layout.statusDot.right + Sc(14);
+        const int statusTextRight = layout.capture.bounds.left - Sc(16);
+        layout.statusTitle = RECT{ statusTextLeft, y + Sc(20), statusTextRight, y + Sc(46) };
+        layout.statusDetail = RECT{ statusTextLeft, y + Sc(46), statusTextRight, y + Sc(68) };
+        y += statusHeight + gutter;
+
+        // 指标 -----------------------------------------------------------
+        const int metricHeight = Sc(88);
+        const int metricGap = Sc(10);
+        const int metricWidth = (contentWidth - metricGap * 3) / 4;
+        for (int index = 0; index < 4; ++index)
+        {
+            MetricBox& metric = layout.metrics[index];
+            const int metricLeft = left + index * (metricWidth + metricGap);
+            const int width = index == 3 ? contentWidth - (metricWidth + metricGap) * 3 : metricWidth;
+            metric.bounds = MakeRect(metricLeft, y, width, metricHeight);
+            metric.icon = MakeRect(metricLeft + Sc(16), y + Sc(16), Sc(14), Sc(14));
+            metric.label = RECT{ metric.icon.right + Sc(8), y + Sc(14), metricLeft + width - Sc(12), y + Sc(32) };
+            metric.value = RECT{ metricLeft + Sc(16), y + Sc(34), metricLeft + width - Sc(12), y + Sc(64) };
+            metric.hint = RECT{ metricLeft + Sc(16), y + Sc(64), metricLeft + width - Sc(12), y + Sc(82) };
         }
-        return std::wstring::npos;
-    }
+        y += metricHeight + Sc(22);
 
-    std::wstring JsonStringField(const std::wstring& json, const wchar_t* key)
-    {
-        size_t position = FindJsonValue(json, key);
-        std::wstring value;
-        if (position != std::wstring::npos)
-            ParseJsonString(json, position, value);
-        return value;
-    }
+        // 设置 -----------------------------------------------------------
+        layout.settingsHeading = RECT{ left, y, left + contentWidth, y + Sc(24) };
+        y += Sc(28);
 
-    int JsonIntField(const std::wstring& json, const wchar_t* key)
-    {
-        const size_t position = FindJsonValue(json, key);
-        if (position == std::wstring::npos) return 0;
-        return static_cast<int>(wcstol(json.c_str() + position, nullptr, 10));
-    }
+        const int rowHeight = Sc(62);
+        const int rowGap = Sc(4);
+        LayoutSettingRow(dc, layout.rows[0], left, y, contentWidth, rowHeight, L"分钟", Sc(76));
+        y += rowHeight + rowGap;
+        LayoutSettingRow(dc, layout.rows[1], left, y, contentWidth, rowHeight, L"天", Sc(76));
+        y += rowHeight + rowGap;
+        LayoutSettingRow(dc, layout.rows[2], left, y, contentWidth, rowHeight, L"", Sc(44));
+        y += rowHeight + rowGap;
+        LayoutSettingRow(dc, layout.rows[3], left, y, contentWidth, rowHeight, L"", Sc(44));
+        y += rowHeight + Sc(22);
 
-    bool JsonBoolField(const std::wstring& json, const wchar_t* key)
-    {
-        const size_t position = FindJsonValue(json, key);
-        return position != std::wstring::npos && json.compare(position, 4, L"true") == 0;
-    }
+        // 存储 -----------------------------------------------------------
+        layout.storageHeading = RECT{ left, y, left + contentWidth, y + Sc(24) };
+        y += Sc(28);
 
-    std::wstring JsonCompositeField(const std::wstring& json, const wchar_t* key, wchar_t open, wchar_t close)
-    {
-        const size_t start = FindJsonValue(json, key);
-        if (start == std::wstring::npos || start >= json.size() || json[start] != open)
-            return L"";
-        int depth = 0;
-        bool inString = false;
-        bool escaped = false;
-        for (size_t position = start; position < json.size(); ++position)
+        const int storageHeight = Sc(104);
+        layout.storageCard = MakeRect(left, y, contentWidth, storageHeight);
+        layout.storageTitle = RECT{ left + Sc(16), y + Sc(14), left + contentWidth - Sc(16), y + Sc(36) };
+
+        layout.open.label = L"打开目录";
+        layout.open.glyph = Glyph::Folder;
+        layout.preview.label = L"浏览记录";
+        layout.preview.glyph = Glyph::Eye;
+        const int storageButtonHeight = Sc(32);
+        const int openWidth = ButtonWidth(dc, layout.open, Sc(104));
+        const int previewWidth = ButtonWidth(dc, layout.preview, Sc(104));
+        const int storageButtonTop = y + Sc(56);
+        const int storageRight = left + contentWidth - Sc(16);
+        LayoutButton(dc, layout.preview, storageRight - previewWidth, storageButtonTop, storageButtonHeight,
+            previewWidth);
+        LayoutButton(dc, layout.open, storageRight - previewWidth - Sc(8) - openWidth, storageButtonTop,
+            storageButtonHeight, openWidth);
+        layout.pathBox = RECT{ left + Sc(16), storageButtonTop,
+            layout.open.bounds.left - Sc(12), storageButtonTop + storageButtonHeight };
+        y += storageHeight + Sc(20);
+
+        // 页脚 -----------------------------------------------------------
+        layout.footer = RECT{ left, y, left + contentWidth, y + Sc(20) };
+        y += Sc(20) + Sc(24);
+
+        layout.contentHeight = y + g_app.scrollY;
+
+        // 滚动条 ---------------------------------------------------------
+        const int overflow = layout.contentHeight - g_app.viewportHeight;
+        layout.scrollVisible = overflow > 0;
+        if (layout.scrollVisible)
         {
-            const wchar_t ch = json[position];
-            if (inString)
-            {
-                if (escaped) escaped = false;
-                else if (ch == L'\\') escaped = true;
-                else if (ch == L'"') inString = false;
-                continue;
-            }
-            if (ch == L'"') { inString = true; continue; }
-            if (ch == open) ++depth;
-            else if (ch == close && --depth == 0)
-                return json.substr(start, position - start + 1);
-        }
-        return L"";
-    }
-
-    std::vector<std::wstring> JsonObjectItems(const std::wstring& array)
-    {
-        std::vector<std::wstring> items;
-        int depth = 0;
-        bool inString = false;
-        bool escaped = false;
-        size_t itemStart = std::wstring::npos;
-        for (size_t position = 0; position < array.size(); ++position)
-        {
-            const wchar_t ch = array[position];
-            if (inString)
-            {
-                if (escaped) escaped = false;
-                else if (ch == L'\\') escaped = true;
-                else if (ch == L'"') inString = false;
-                continue;
-            }
-            if (ch == L'"') { inString = true; continue; }
-            if (ch == L'{')
-            {
-                if (depth++ == 0) itemStart = position;
-            }
-            else if (ch == L'}' && depth > 0 && --depth == 0 && itemStart != std::wstring::npos)
-            {
-                items.push_back(array.substr(itemStart, position - itemStart + 1));
-                itemStart = std::wstring::npos;
-            }
-        }
-        return items;
-    }
-
-    PreviewRecordInfo ParsePreviewRecord(const std::wstring& directory)
-    {
-        PreviewRecordInfo record;
-        const std::wstring json = ReadUtf8File(Combine(directory, L"snapshot.json"));
-        if (json.empty())
-            return record;
-        record.capturedAt = JsonStringField(json, L"CapturedAtLocal");
-        record.desktopScreenshot = JsonStringField(json, L"FullDesktopScreenshot");
-        const std::wstring windowsArray = JsonCompositeField(json, L"Windows", L'[', L']');
-        for (const auto& object : JsonObjectItems(windowsArray))
-        {
-            PreviewWindowInfo item;
-            item.index = JsonIntField(object, L"Index");
-            item.processId = JsonIntField(object, L"ProcessId");
-            item.title = JsonStringField(object, L"Title");
-            item.processName = JsonStringField(object, L"ProcessName");
-            item.processCommandLine = JsonStringField(object, L"ProcessCommandLine");
-            item.windowClass = JsonStringField(object, L"WindowClass");
-            item.screenshotFile = JsonStringField(object, L"ScreenshotFile");
-            item.screenshotStatus = JsonStringField(object, L"ScreenshotStatus");
-            item.minimized = JsonBoolField(object, L"IsMinimized");
-            const std::wstring bounds = JsonCompositeField(object, L"Bounds", L'{', L'}');
-            item.bounds.x = JsonIntField(bounds, L"X");
-            item.bounds.y = JsonIntField(bounds, L"Y");
-            item.bounds.width = JsonIntField(bounds, L"Width");
-            item.bounds.height = JsonIntField(bounds, L"Height");
-            const std::wstring tabs = JsonCompositeField(object, L"ExplorerTabs", L'[', L']');
-            for (const auto& tabObject : JsonObjectItems(tabs))
-            {
-                PreviewTabInfo tab;
-                tab.displayName = JsonStringField(tabObject, L"DisplayName");
-                tab.location = JsonStringField(tabObject, L"Location");
-                tab.locationKind = JsonStringField(tabObject, L"LocationKind");
-                tab.selected = JsonBoolField(tabObject, L"IsSelected");
-                item.explorerTabs.push_back(std::move(tab));
-            }
-            record.windows.push_back(std::move(item));
-        }
-        return record;
-    }
-
-    std::wstring SingleLine(std::wstring value)
-    {
-        std::replace(value.begin(), value.end(), L'\r', L' ');
-        std::replace(value.begin(), value.end(), L'\n', L' ');
-        if (value.size() > 76) value = value.substr(0, 73) + L"…";
-        return value;
-    }
-
-    std::wstring PreviewImagePath(const PreviewState* state, const std::wstring& relative)
-    {
-        if (relative.empty()) return L"";
-        std::wstring normalized = relative;
-        std::replace(normalized.begin(), normalized.end(), L'/', L'\\');
-        return Combine(state->selectedDirectory, normalized);
-    }
-
-    void LoadPreviewImage(PreviewState* state, const std::wstring& path)
-    {
-        state->currentImagePath.clear();
-        state->image.reset();
-        if (FileExists(path))
-        {
-            auto image = std::make_unique<Image>(path.c_str());
-            if (image->GetLastStatus() == Ok)
-            {
-                state->currentImagePath = path;
-                state->image = std::move(image);
-            }
-        }
-        EnableWindow(state->openOriginal, !state->currentImagePath.empty());
-    }
-
-    void LoadPreviewSelection(PreviewState* state, int listIndex)
-    {
-        if (state == nullptr) return;
-        std::wstringstream details;
-        if (listIndex <= 0)
-        {
-            state->selectedWindow = -1;
-            SetWindowTextW(state->imageHeader, L"全桌面");
-            LoadPreviewImage(state, PreviewImagePath(state, state->record.desktopScreenshot));
-            size_t screenshots = state->record.desktopScreenshot.empty() ? 0 : 1;
-            size_t tabs = 0;
-            for (const auto& item : state->record.windows)
-            {
-                if (!item.screenshotFile.empty()) ++screenshots;
-                tabs += item.explorerTabs.size();
-            }
-            details << L"记录时间\r\n" << (state->record.capturedAt.empty() ? L"未知" : state->record.capturedAt)
-                << L"\r\n\r\n窗口\r\n" << state->record.windows.size()
-                << L"\r\n\r\n截图\r\n" << screenshots
-                << L"\r\n\r\nExplorer Tab\r\n" << tabs;
+            const int trackLeft = clientWidth - Sc(12);
+            layout.scrollTrack = RECT{ trackLeft, Sc(4), clientWidth - Sc(4), g_app.viewportHeight - Sc(4) };
+            const int trackHeight = layout.scrollTrack.bottom - layout.scrollTrack.top;
+            const int thumbHeight = (std::max)(Sc(32),
+                MulDiv(trackHeight, g_app.viewportHeight, layout.contentHeight));
+            const int travel = trackHeight - thumbHeight;
+            const int thumbTop = layout.scrollTrack.top +
+                (overflow > 0 ? MulDiv(travel, g_app.scrollY, overflow) : 0);
+            layout.scrollThumb = RECT{ layout.scrollTrack.left, thumbTop,
+                layout.scrollTrack.right, thumbTop + thumbHeight };
         }
         else
         {
-            const int windowIndex = listIndex - 1;
-            if (windowIndex < 0 || windowIndex >= static_cast<int>(state->record.windows.size())) return;
-            state->selectedWindow = windowIndex;
-            const auto& item = state->record.windows[static_cast<size_t>(windowIndex)];
-            SetWindowTextW(state->imageHeader, item.title.empty() ? item.processName.c_str() : item.title.c_str());
-            LoadPreviewImage(state, PreviewImagePath(state, item.screenshotFile));
-            details << L"标题\r\n" << (item.title.empty() ? L"（无标题）" : item.title)
-                << L"\r\n\r\n进程\r\n" << item.processName << L"  ·  PID " << item.processId
-                << L"\r\n\r\n命令行\r\n" << (item.processCommandLine.empty() ? L"不可读取" : item.processCommandLine)
-                << L"\r\n\r\n窗口类\r\n" << item.windowClass
-                << L"\r\n\r\n位置\r\n" << item.bounds.x << L", " << item.bounds.y << L"  ·  "
-                << item.bounds.width << L" × " << item.bounds.height
-                << (item.minimized ? L"  ·  已最小化" : L"")
-                << L"\r\n\r\n截图状态\r\n" << item.screenshotStatus;
-            if (!item.explorerTabs.empty())
+            layout.scrollTrack = RECT{ 0, 0, 0, 0 };
+            layout.scrollThumb = RECT{ 0, 0, 0, 0 };
+        }
+
+        PositionEdit(g_app.interval, layout.rows[0].control);
+        PositionEdit(g_app.retention, layout.rows[1].control);
+        PositionEdit(g_app.path, layout.pathBox);
+        ReleaseDC(g_app.window, dc);
+    }
+
+    void ClampScroll()
+    {
+        const int overflow = g_app.layout.contentHeight - g_app.viewportHeight;
+        const int maximum = (std::max)(0, overflow);
+        g_app.scrollY = (std::max)(0, (std::min)(maximum, g_app.scrollY));
+    }
+
+    void ScrollBy(int delta)
+    {
+        const int before = g_app.scrollY;
+        g_app.scrollY += delta;
+        ClampScroll();
+        if (g_app.scrollY != before)
+        {
+            RebuildLayout();
+            ClampScroll();
+            InvalidateRect(g_app.window, nullptr, FALSE);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // 命中测试
+    // ------------------------------------------------------------------
+    Item HitTest(POINT point)
+    {
+        const Layout& layout = g_app.layout;
+        if (layout.scrollVisible && Contains(layout.scrollThumb, point))
+            return ItemScrollThumb;
+        if (layout.capture.enabled && Contains(layout.capture.bounds, point))
+            return ItemCapture;
+        if (Contains(layout.pause.bounds, point))
+            return ItemPause;
+        if (Contains(layout.rows[2].control, point) || Contains(layout.rows[2].bounds, point))
+            return ItemStartup;
+        if (Contains(layout.rows[3].control, point) || Contains(layout.rows[3].bounds, point))
+            return ItemBlockEndSession;
+        if (Contains(layout.open.bounds, point))
+            return ItemOpen;
+        if (Contains(layout.preview.bounds, point))
+            return ItemPreview;
+        return ItemNone;
+    }
+
+    // ------------------------------------------------------------------
+    // 绘制
+    // ------------------------------------------------------------------
+    void DrawCardShape(Graphics& graphics, const RECT& bounds, const Palette& palette)
+    {
+        FillRoundedRectWithStroke(graphics, ToRectF(bounds), static_cast<float>(Sc(8)),
+            palette.cardBackground, palette.cardStroke);
+    }
+
+    void DrawFocusRing(Graphics& graphics, const RECT& bounds, const Palette& palette, COLORREF innerColor,
+        int radius)
+    {
+        RECT outer = bounds;
+        InflateRect(&outer, Sc(3), Sc(3));
+        StrokeRoundedRect(graphics, ToRectF(outer), static_cast<float>(radius + Sc(3)),
+            palette.textPrimary, static_cast<float>(Sc(2)));
+        RECT inner = bounds;
+        InflateRect(&inner, Sc(1), Sc(1));
+        StrokeRoundedRect(graphics, ToRectF(inner), static_cast<float>(radius + Sc(1)),
+            innerColor, static_cast<float>(Sc(1)));
+    }
+
+    void DrawButtonShape(Graphics& graphics, const ButtonBox& button, Item id, const Palette& palette,
+        COLORREF surroundColor)
+    {
+        const bool hot = g_app.hot == id;
+        const bool pressed = g_app.pressed == id && hot;
+        COLORREF fill;
+        COLORREF stroke;
+        COLORREF foreground;
+
+        if (!button.enabled)
+        {
+            fill = button.accent ? Blend(palette.accent, palette.windowBackground, 0.25)
+                : palette.controlBackgroundPressed;
+            stroke = palette.controlStroke;
+            foreground = palette.textDisabled;
+        }
+        else if (button.accent)
+        {
+            fill = pressed ? palette.accentPressed : (hot ? palette.accentHover : palette.accent);
+            stroke = fill;
+            foreground = palette.textOnAccent;
+        }
+        else
+        {
+            fill = pressed ? palette.controlBackgroundPressed
+                : (hot ? palette.controlBackgroundHover : palette.controlBackground);
+            stroke = palette.controlStroke;
+            foreground = pressed ? palette.textSecondary : palette.textPrimary;
+        }
+
+        const float radius = static_cast<float>(Sc(6));
+        FillRoundedRectWithStroke(graphics, ToRectF(button.bounds), radius, fill, stroke);
+        if (button.glyph != Glyph::None)
+            DrawGlyph(graphics, button.glyph, ToRectF(button.icon), foreground,
+                static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f);
+        if (g_app.focus == id)
+            DrawFocusRing(graphics, button.bounds, palette, surroundColor, Sc(6));
+    }
+
+    void DrawButtonText(HDC dc, const ButtonBox& button, Item id, const Palette& palette)
+    {
+        const bool hot = g_app.hot == id;
+        const bool pressed = g_app.pressed == id && hot;
+        COLORREF foreground;
+        if (!button.enabled)
+            foreground = palette.textDisabled;
+        else if (button.accent)
+            foreground = palette.textOnAccent;
+        else
+            foreground = pressed ? palette.textSecondary : palette.textPrimary;
+        DrawLabel(dc, button.label, g_app.metrics.Font(TextStyle::Body), button.text, foreground,
+            TextLeft | TextMiddle);
+    }
+
+    void DrawSwitchShape(Graphics& graphics, const RECT& control, bool on, Item id, const Palette& palette,
+        COLORREF surroundColor)
+    {
+        const bool hot = g_app.hot == id;
+        const bool pressed = g_app.pressed == id && hot;
+
+        const int trackWidth = Sc(40);
+        const int trackHeight = Sc(20);
+        const int trackLeft = control.right - trackWidth;
+        const int trackTop = control.top + (control.bottom - control.top - trackHeight) / 2;
+        const RECT track = MakeRect(trackLeft, trackTop, trackWidth, trackHeight);
+        const float radius = trackHeight / 2.0f;
+
+        COLORREF fill;
+        COLORREF stroke;
+        COLORREF knob;
+        if (on)
+        {
+            fill = pressed ? palette.accentPressed : (hot ? palette.accentHover : palette.accent);
+            stroke = fill;
+            knob = palette.textOnAccent;
+        }
+        else
+        {
+            fill = pressed ? palette.controlBackgroundPressed
+                : (hot ? palette.controlBackgroundHover : palette.controlBackground);
+            stroke = palette.dark ? palette.textTertiary : palette.textSecondary;
+            knob = palette.textSecondary;
+        }
+        FillRoundedRect(graphics, ToRectF(track), radius, fill);
+        StrokeRoundedRect(graphics, ToRectF(track), radius, stroke, static_cast<float>(Sc(1)));
+
+        // 按下时 Fluent 的滑块会横向拉长一点。
+        const float knobRadius = static_cast<float>(on ? Sc(7) : Sc(6)) + (pressed ? Sc(1) * 0.5f : 0.0f);
+        const float inset = static_cast<float>(Sc(10));
+        const float centerX = on ? track.right - inset : track.left + inset;
+        const float centerY = trackTop + trackHeight / 2.0f;
+        FillCircle(graphics, centerX, centerY, knobRadius, knob);
+
+        if (g_app.focus == id)
+            DrawFocusRing(graphics, track, palette, surroundColor, trackHeight / 2);
+    }
+
+    void DrawInputShape(Graphics& graphics, const RECT& box, const Palette& palette, bool focused)
+    {
+        const float radius = static_cast<float>(Sc(4));
+        FillRoundedRectWithStroke(graphics, ToRectF(box), radius, palette.inputBackground, palette.inputStroke);
+        DrawInputUnderline(graphics, ToRectF(box), radius,
+            focused ? palette.accent : palette.inputUnderline,
+            static_cast<float>(focused ? Sc(2) : Sc(1)));
+    }
+
+    void PaintShapes(Graphics& graphics, const Palette& palette)
+    {
+        const Layout& layout = g_app.layout;
+
+        // 页眉标记
+        FillRoundedRect(graphics, ToRectF(layout.headerMark), static_cast<float>(Sc(9)), palette.accent);
+        RECT markGlyph = layout.headerMark;
+        InflateRect(&markGlyph, -Sc(9), -Sc(9));
+        DrawGlyph(graphics, Glyph::Camera, ToRectF(markGlyph), palette.textOnAccent,
+            static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.5f);
+
+        // 状态卡
+        DrawCardShape(graphics, layout.statusCard, palette);
+        const COLORREF stateColor = StateColor(palette);
+        const float dotRadius = (layout.statusDot.right - layout.statusDot.left) / 2.0f;
+        // 状态点外侧加一圈同色低透明光晕，弱化纯色圆点的生硬感。
+        FillCircle(graphics, layout.statusDot.left + dotRadius, layout.statusDot.top + dotRadius,
+            dotRadius * 2.0f, Blend(stateColor, palette.cardBackground, 0.20));
+        FillCircle(graphics, layout.statusDot.left + dotRadius, layout.statusDot.top + dotRadius,
+            dotRadius, stateColor);
+        DrawButtonShape(graphics, layout.capture, ItemCapture, palette, palette.cardBackground);
+        DrawButtonShape(graphics, layout.pause, ItemPause, palette, palette.cardBackground);
+
+        // 指标卡
+        const Glyph metricGlyphs[4] = { Glyph::Clock, Glyph::Windows, Glyph::Image, Glyph::Tab };
+        for (int index = 0; index < 4; ++index)
+        {
+            DrawCardShape(graphics, layout.metrics[index].bounds, palette);
+            DrawGlyph(graphics, metricGlyphs[index], ToRectF(layout.metrics[index].icon), palette.accent,
+                static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f);
+        }
+
+        // 设置行
+        const Glyph rowGlyphs[4] = { Glyph::Clock, Glyph::Trash, Glyph::Power, Glyph::Shield };
+        const bool switchStates[4] = { false, false, g_app.startupEnabled, g_app.settings.blockEndSession };
+        for (int index = 0; index < 4; ++index)
+        {
+            const SettingRow& row = layout.rows[index];
+            const bool hot = (index == 2 && g_app.hot == ItemStartup) ||
+                (index == 3 && g_app.hot == ItemBlockEndSession);
+            FillRoundedRectWithStroke(graphics, ToRectF(row.bounds), static_cast<float>(Sc(6)),
+                hot ? Blend(palette.subtleHover, palette.cardBackground, 0.55) : palette.cardBackground,
+                palette.cardStroke);
+            DrawGlyph(graphics, rowGlyphs[index], ToRectF(row.icon), palette.textSecondary,
+                static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f);
+
+            if (index < 2)
             {
-                details << L"\r\n\r\nExplorer Tab";
-                for (const auto& tab : item.explorerTabs)
-                    details << L"\r\n" << (tab.selected ? L"● " : L"○ ")
-                        << (tab.displayName.empty() ? L"未命名" : tab.displayName)
-                        << L"\r\n   " << (tab.location.empty() ? L"路径不可读取" : tab.location);
+                const HWND edit = index == 0 ? g_app.interval : g_app.retention;
+                DrawInputShape(graphics, row.control, palette, GetFocus() == edit);
+            }
+            else
+            {
+                DrawSwitchShape(graphics, row.control, switchStates[index],
+                    index == 2 ? ItemStartup : ItemBlockEndSession, palette, palette.cardBackground);
             }
         }
-        SetWindowTextW(state->details, details.str().c_str());
-        InvalidateRect(state->window, &state->imageArea, TRUE);
-    }
 
-    void LoadPreviewEntry(PreviewState* state, int index)
-    {
-        if (state == nullptr || index < 0 || index >= static_cast<int>(state->entries.size()))
-            return;
-        state->selectedDirectory = state->entries[static_cast<size_t>(index)].directoryPath;
-        state->record = ParsePreviewRecord(state->selectedDirectory);
-        if (state->record.desktopScreenshot.empty() && FileExists(Combine(state->selectedDirectory, L"desktop-full.jpg")))
-            state->record.desktopScreenshot = L"desktop-full.jpg";
+        // 存储卡
+        DrawCardShape(graphics, layout.storageCard, palette);
+        DrawInputShape(graphics, layout.pathBox, palette, GetFocus() == g_app.path);
+        DrawButtonShape(graphics, layout.open, ItemOpen, palette, palette.cardBackground);
+        DrawButtonShape(graphics, layout.preview, ItemPreview, palette, palette.cardBackground);
 
-        SendMessageW(state->windowList, LB_RESETCONTENT, 0, 0);
-        SendMessageW(state->windowList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"全桌面"));
-        for (const auto& item : state->record.windows)
+        // 滚动条
+        if (layout.scrollVisible)
         {
-            wchar_t number[16]{};
-            swprintf_s(number, L"%02d", item.index);
-            const std::wstring label = std::wstring(number) + L"  " + item.processName +
-                (item.title.empty() ? L"" : L"  ·  " + SingleLine(item.title));
-            SendMessageW(state->windowList, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+            const bool active = g_app.hot == ItemScrollThumb || g_app.draggingScroll;
+            RECT thumb = layout.scrollThumb;
+            if (!active)
+                thumb.left = thumb.right - Sc(3);
+            const float radius = (thumb.right - thumb.left) / 2.0f;
+            if (active)
+                FillRoundedRect(graphics, ToRectF(layout.scrollTrack),
+                    static_cast<float>(layout.scrollTrack.right - layout.scrollTrack.left) / 2.0f,
+                    Blend(palette.cardBackground, palette.windowBackground, 0.85));
+            FillRoundedRect(graphics, ToRectF(thumb), radius,
+                active ? palette.textSecondary : palette.textTertiary);
         }
-        SendMessageW(state->windowList, LB_SETHORIZONTALEXTENT, 760, 0);
-        SendMessageW(state->windowList, LB_SETCURSEL, 0, 0);
-
-        size_t tabs = 0;
-        for (const auto& item : state->record.windows) tabs += item.explorerTabs.size();
-        const std::wstring summary = (state->record.capturedAt.empty() ? state->entries[static_cast<size_t>(index)].displayName : state->record.capturedAt)
-            + L"  ·  " + std::to_wstring(state->record.windows.size()) + L" 个窗口  ·  "
-            + std::to_wstring(tabs) + L" 个 Explorer Tab";
-        SetWindowTextW(state->summary, summary.c_str());
-        LoadPreviewSelection(state, 0);
     }
 
-    void LayoutPreview(HWND window, PreviewState* state)
+    void PaintTexts(HDC dc, const Palette& palette)
     {
-        if (state == nullptr) return;
-        RECT client{};
-        GetClientRect(window, &client);
-        const int width = client.right;
-        const int height = client.bottom;
-        const int margin = 18;
-        const int gap = 12;
-        int y = 16;
-        if (state->warning != nullptr)
+        const Layout& layout = g_app.layout;
+
+        DrawLabel(dc, L"窗口足迹 Lite", g_app.metrics.Font(TextStyle::Subtitle), layout.headerTitle,
+            palette.textPrimary, TextLeft | TextBottom | TextEllipsis);
+        DrawLabel(dc, L"本机工作现场定时记录器", g_app.metrics.Font(TextStyle::Caption), layout.headerSubtitle,
+            palette.textTertiary, TextLeft | TextTop | TextEllipsis);
+
+        DrawLabel(dc, g_app.statusTitle, g_app.metrics.Font(TextStyle::BodyLarge), layout.statusTitle,
+            palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
+        DrawLabel(dc, g_app.statusDetail, g_app.metrics.Font(TextStyle::Caption), layout.statusDetail,
+            palette.textSecondary, TextLeft | TextMiddle | TextEllipsis);
+        DrawButtonText(dc, layout.capture, ItemCapture, palette);
+        DrawButtonText(dc, layout.pause, ItemPause, palette);
+
+        const wchar_t* metricLabels[4] = { L"最近记录", L"窗口", L"截图", L"Explorer Tab" };
+        const wchar_t* metricHints[4] = { L"本机时间", L"可见顶层窗口", L"含一张全桌面", L"所有标签路径" };
+        for (int index = 0; index < 4; ++index)
         {
-            MoveWindow(state->warning, margin, y, width - margin * 2, 28, TRUE);
-            y += 34;
+            const MetricBox& metric = layout.metrics[index];
+            DrawLabel(dc, metricLabels[index], g_app.metrics.Font(TextStyle::Caption), metric.label,
+                palette.textSecondary, TextLeft | TextMiddle | TextEllipsis);
+            DrawLabel(dc, g_app.metricValues[index], g_app.metrics.Font(TextStyle::Numeric), metric.value,
+                palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
+            DrawLabel(dc, metricHints[index], g_app.metrics.Font(TextStyle::Caption), metric.hint,
+                palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
         }
 
-        const int buttonWidth = 104;
-        MoveWindow(state->combo, margin, y, width - margin * 2 - buttonWidth * 2 - gap * 2, 300, TRUE);
-        MoveWindow(state->openOriginal, width - margin - buttonWidth * 2 - gap, y, buttonWidth, 28, TRUE);
-        MoveWindow(state->open, width - margin - buttonWidth, y, buttonWidth, 28, TRUE);
-        MoveWindow(state->summary, margin, y + 36, width - margin * 2, 24, TRUE);
+        DrawLabel(dc, L"记录设置", g_app.metrics.Font(TextStyle::BodyStrong), layout.settingsHeading,
+            palette.textPrimary, TextLeft | TextMiddle);
 
-        const int bodyTop = y + 70;
-        const int headerHeight = 24;
-        const int leftWidth = std::min(290, std::max(230, width / 4));
-        const int rightWidth = std::min(350, std::max(300, width / 4));
-        const int centerLeft = margin + leftWidth + gap;
-        const int centerRight = width - margin - rightWidth - gap;
-        MoveWindow(state->windowHeader, margin, bodyTop, leftWidth, headerHeight, TRUE);
-        MoveWindow(state->windowList, margin, bodyTop + headerHeight, leftWidth, height - bodyTop - headerHeight - margin, TRUE);
-        MoveWindow(state->imageHeader, centerLeft, bodyTop, std::max(100, centerRight - centerLeft), headerHeight, TRUE);
-        state->imageArea = { centerLeft, bodyTop + headerHeight, centerRight, height - margin };
-        MoveWindow(state->detailsHeader, centerRight + gap, bodyTop, rightWidth, headerHeight, TRUE);
-        MoveWindow(state->details, centerRight + gap, bodyTop + headerHeight, rightWidth,
-            height - bodyTop - headerHeight - margin, TRUE);
+        const wchar_t* rowTitles[4] = {
+            L"记录频率", L"自动清理", L"登录后自动启动", L"阻止关机、重启和注销"
+        };
+        const wchar_t* rowSubtitles[4] = {
+            L"每隔多久保存一次当前工作现场",
+            L"超出保留期的记录会在下次记录后删除，0 表示永久保留",
+            L"开机登录 Windows 后在后台继续记录",
+            L"只能拒绝普通的会话结束请求，无法阻止强制关机"
+        };
+        const wchar_t* rowSuffixes[4] = { L"分钟", L"天", L"", L"" };
+        for (int index = 0; index < 4; ++index)
+        {
+            const SettingRow& row = layout.rows[index];
+            DrawLabel(dc, rowTitles[index], g_app.metrics.Font(TextStyle::Body), row.title,
+                palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
+            DrawLabel(dc, rowSubtitles[index], g_app.metrics.Font(TextStyle::Caption), row.subtitle,
+                palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
+            if (rowSuffixes[index][0] != L'\0')
+                DrawLabel(dc, rowSuffixes[index], g_app.metrics.Font(TextStyle::Body), row.suffix,
+                    palette.textSecondary, TextLeft | TextMiddle);
+        }
+
+        DrawLabel(dc, L"记录保存位置", g_app.metrics.Font(TextStyle::BodyStrong), layout.storageHeading,
+            palette.textPrimary, TextLeft | TextMiddle);
+        DrawLabel(dc, L"所有截图与结构化数据只写入本机，不会上传任何位置。",
+            g_app.metrics.Font(TextStyle::Caption), layout.storageTitle,
+            palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
+        DrawButtonText(dc, layout.open, ItemOpen, palette);
+        DrawButtonText(dc, layout.preview, ItemPreview, palette);
+
+        DrawLabel(dc, L"每次记录包含 desktop-full.jpg、snapshot.json、windows.txt 与逐窗口截图。",
+            g_app.metrics.Font(TextStyle::Caption), layout.footer, palette.textTertiary,
+            TextLeft | TextMiddle | TextEllipsis);
     }
 
-    void PaintPreview(HWND window, PreviewState* state)
+    void PaintMain(HWND window)
     {
         PAINTSTRUCT paint{};
         HDC dc = BeginPaint(window, &paint);
-        HBRUSH background = CreateSolidBrush(RGB(20, 20, 20));
-        FillRect(dc, &state->imageArea, background);
-        DeleteObject(background);
-        FrameRect(dc, &state->imageArea, static_cast<HBRUSH>(GetStockObject(GRAY_BRUSH)));
-        if (state->image)
+        RECT client{};
+        GetClientRect(window, &client);
+        const Palette& palette = CurrentPalette();
+
         {
-            const UINT sourceWidth = state->image->GetWidth();
-            const UINT sourceHeight = state->image->GetHeight();
-            const int availableWidth = std::max(1L, state->imageArea.right - state->imageArea.left - 4);
-            const int availableHeight = std::max(1L, state->imageArea.bottom - state->imageArea.top - 4);
-            const double scale = std::min(static_cast<double>(availableWidth) / std::max<UINT>(1, sourceWidth),
-                static_cast<double>(availableHeight) / std::max<UINT>(1, sourceHeight));
-            const int drawWidth = static_cast<int>(sourceWidth * scale);
-            const int drawHeight = static_cast<int>(sourceHeight * scale);
-            const int x = state->imageArea.left + (availableWidth - drawWidth) / 2 + 2;
-            const int y = state->imageArea.top + (availableHeight - drawHeight) / 2 + 2;
-            Graphics graphics(dc);
-            graphics.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-            graphics.DrawImage(state->image.get(), x, y, drawWidth, drawHeight);
+            BufferedPaint buffer(window, dc, client, palette.windowBackground);
+            {
+                Graphics graphics(buffer.Dc());
+                graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+                graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+                PaintShapes(graphics, palette);
+            }
+            // Graphics 已析构，HDC 状态归还后再用 GDI 画文字，两套 API 不会互相干扰。
+            PaintTexts(buffer.Dc(), palette);
         }
-        else
-        {
-            RECT textArea = state->imageArea;
-            SetBkMode(dc, TRANSPARENT);
-            SetTextColor(dc, RGB(215, 215, 215));
-            DrawTextW(dc, L"该项目没有可用截图", -1, &textArea, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
+
         EndPaint(window, &paint);
     }
 
-    LRESULT CALLBACK PreviewWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+    // ------------------------------------------------------------------
+    // 交互
+    // ------------------------------------------------------------------
+    void SaveEditSetting(Item item)
     {
-        auto* state = reinterpret_cast<PreviewState*>(GetWindowLongPtrW(window, GWLP_USERDATA));
-        switch (message)
-        {
-        case WM_NCCREATE:
-        {
-            auto* create = reinterpret_cast<CREATESTRUCTW*>(lParam);
-            state = static_cast<PreviewState*>(create->lpCreateParams);
-            state->window = window;
-            SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(state));
-            return TRUE;
-        }
-        case WM_CREATE:
-        {
-            state->warning = state->recovery
-                ? MakeControl(0, WC_STATICW, L"上次运行未正常结束，已打开最近保存的工作现场。", SS_LEFT, 0, window, g_app.metricFont)
-                : nullptr;
-            state->combo = MakeControl(0, WC_COMBOBOXW, L"", CBS_DROPDOWNLIST | WS_VSCROLL, IdPreviewCombo, window, g_app.normalFont);
-            state->openOriginal = MakeControl(0, WC_BUTTONW, L"查看原图", BS_PUSHBUTTON, IdPreviewOriginal, window, g_app.normalFont);
-            state->open = MakeControl(0, WC_BUTTONW, L"打开目录", BS_PUSHBUTTON, IdPreviewOpen, window, g_app.normalFont);
-            state->summary = MakeControl(0, WC_STATICW, L"", SS_LEFT, 0, window, g_app.normalFont);
-            state->windowHeader = MakeControl(0, WC_STATICW, L"窗口", SS_LEFT, 0, window, g_app.metricFont);
-            state->windowList = MakeControl(WS_EX_CLIENTEDGE, WC_LISTBOXW, L"", LBS_NOTIFY | LBS_NOINTEGRALHEIGHT | WS_VSCROLL | WS_HSCROLL,
-                IdPreviewWindowList, window, g_app.normalFont);
-            state->imageHeader = MakeControl(0, WC_STATICW, L"全桌面", SS_LEFT | SS_ENDELLIPSIS, 0, window, g_app.metricFont);
-            state->detailsHeader = MakeControl(0, WC_STATICW, L"详情", SS_LEFT, 0, window, g_app.metricFont);
-            state->details = MakeControl(WS_EX_CLIENTEDGE, WC_EDITW, L"", ES_MULTILINE | ES_READONLY | ES_AUTOVSCROLL | WS_VSCROLL,
-                IdPreviewDetails, window, g_app.normalFont);
-
-            int selection = 0;
-            for (size_t index = 0; index < state->entries.size(); ++index)
-            {
-                SendMessageW(state->combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(state->entries[index].displayName.c_str()));
-                if (!state->selectedDirectory.empty() && _wcsicmp(state->selectedDirectory.c_str(), state->entries[index].directoryPath.c_str()) == 0)
-                    selection = static_cast<int>(index);
-            }
-            SendMessageW(state->combo, CB_SETCURSEL, selection, 0);
-            LayoutPreview(window, state);
-            LoadPreviewEntry(state, selection);
-            return 0;
-        }
-        case WM_GETMINMAXINFO:
-        {
-            auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
-            limits->ptMinTrackSize.x = 920;
-            limits->ptMinTrackSize.y = 580;
-            return 0;
-        }
-        case WM_SIZE:
-            LayoutPreview(window, state);
-            InvalidateRect(window, nullptr, TRUE);
-            return 0;
-        case WM_COMMAND:
-            if (LOWORD(wParam) == IdPreviewCombo && HIWORD(wParam) == CBN_SELCHANGE)
-            {
-                LoadPreviewEntry(state, static_cast<int>(SendMessageW(state->combo, CB_GETCURSEL, 0, 0)));
-                return 0;
-            }
-            if (LOWORD(wParam) == IdPreviewWindowList && (HIWORD(wParam) == LBN_SELCHANGE || HIWORD(wParam) == LBN_DBLCLK))
-            {
-                LoadPreviewSelection(state, static_cast<int>(SendMessageW(state->windowList, LB_GETCURSEL, 0, 0)));
-                return 0;
-            }
-            if (LOWORD(wParam) == IdPreviewOpen && HIWORD(wParam) == BN_CLICKED)
-            {
-                if (!state->selectedDirectory.empty()) OpenFolder(state->selectedDirectory);
-                return 0;
-            }
-            if (LOWORD(wParam) == IdPreviewOriginal && HIWORD(wParam) == BN_CLICKED)
-            {
-                if (!state->currentImagePath.empty())
-                    ShellExecuteW(nullptr, L"open", state->currentImagePath.c_str(), nullptr, state->selectedDirectory.c_str(), SW_SHOWNORMAL);
-                return 0;
-            }
-            break;
-        case WM_PAINT:
-            PaintPreview(window, state);
-            return 0;
-        case WM_CLOSE:
-            DestroyWindow(window);
-            return 0;
-        case WM_NCDESTROY:
-            if (g_previewWindow == window) g_previewWindow = nullptr;
-            SetWindowLongPtrW(window, GWLP_USERDATA, 0);
-            delete state;
-            return 0;
-        }
-        return DefWindowProcW(window, message, wParam, lParam);
-    }
-
-    void ShowPreview(bool recovery, const std::wstring& requestedDirectory)
-    {
-        if (g_previewWindow != nullptr)
-        {
-            ShowWindow(g_previewWindow, SW_RESTORE);
-            SetForegroundWindow(g_previewWindow);
-            return;
-        }
-        auto entries = ListHistory(g_app.recordsRoot, 200);
-        if (!requestedDirectory.empty() && DirectoryExists(requestedDirectory))
-        {
-            const auto found = std::find_if(entries.begin(), entries.end(), [&](const HistoryEntry& entry)
-            {
-                return _wcsicmp(entry.directoryPath.c_str(), requestedDirectory.c_str()) == 0;
-            });
-            if (found == entries.end()) entries.insert(entries.begin(), HistoryEntry{ requestedDirectory, LastPart(requestedDirectory) });
-        }
-        if (entries.empty())
-        {
-            MessageBoxW(g_app.window, L"还没有可预览的记录。", L"窗口足迹 Lite", MB_OK | MB_ICONINFORMATION);
-            return;
-        }
-        auto state = std::make_unique<PreviewState>();
-        state->entries = std::move(entries);
-        state->selectedDirectory = requestedDirectory;
-        state->recovery = recovery;
-        g_previewWindow = CreateWindowExW(WS_EX_APPWINDOW, PreviewClassName,
-            recovery ? L"恢复工作现场" : L"记录浏览器", WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            CW_USEDEFAULT, CW_USEDEFAULT, 1180, 740, g_app.window, nullptr, GetModuleHandleW(nullptr), state.get());
-        if (g_previewWindow != nullptr)
-        {
-            state.release();
-            SetWindowTextW(g_previewWindow, recovery ? L"恢复工作现场" : L"记录浏览器");
-            ShowWindow(g_previewWindow, SW_SHOW);
-            SetForegroundWindow(g_previewWindow);
-        }
-    }
-
-    void LayoutMain(HWND window)
-    {
-        RECT client{};
-        GetClientRect(window, &client);
-        const int width = client.right - client.left;
-        const int margin = 20;
-        const int innerWidth = width - margin * 2;
-
-        MoveWindow(g_app.title, margin + 2, 16, 260, 34, TRUE);
-        MoveWindow(g_app.status, margin + 2, 58, 112, 24, TRUE);
-        MoveWindow(g_app.statusDetail, margin + 124, 58, std::max(180, innerWidth - 124), 24, TRUE);
-
-        int buttonX = width - margin;
-        const int buttonY = 17;
-        buttonX -= 90; MoveWindow(g_app.open, buttonX, buttonY, 90, 36, TRUE);
-        buttonX -= 82; MoveWindow(g_app.preview, buttonX, buttonY, 74, 36, TRUE);
-        buttonX -= 82; MoveWindow(g_app.pause, buttonX, buttonY, 74, 36, TRUE);
-        buttonX -= 104; MoveWindow(g_app.capture, buttonX, buttonY, 96, 36, TRUE);
-
-        const int panelLeft = margin + 18;
-        const int half = width / 2;
-        MoveWindow(g_app.settingsTitle, panelLeft, 110, 140, 24, TRUE);
-        MoveWindow(g_app.intervalLabel, panelLeft, 151, 76, 26, TRUE);
-        MoveWindow(g_app.interval, panelLeft + 82, 146, 68, 31, TRUE);
-        MoveWindow(g_app.intervalSuffix, panelLeft + 160, 151, 52, 26, TRUE);
-        MoveWindow(g_app.retentionLabel, half, 151, 76, 26, TRUE);
-        MoveWindow(g_app.retention, half + 82, 146, 68, 31, TRUE);
-        MoveWindow(g_app.retentionSuffix, half + 160, 151, 142, 26, TRUE);
-        MoveWindow(g_app.startup, panelLeft, 193, 230, 32, TRUE);
-        MoveWindow(g_app.blockEndSession, half, 193, std::max(220, width - half - 38), 32, TRUE);
-        MoveWindow(g_app.pathLabel, panelLeft, 262, 120, 24, TRUE);
-        MoveWindow(g_app.path, panelLeft, 290, width - panelLeft * 2, 31, TRUE);
-
-        InvalidateRect(window, nullptr, TRUE);
-    }
-
-    void CreateMainControls(HWND window)
-    {
-        NONCLIENTMETRICSW metrics{ sizeof(metrics) };
-        SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0);
-        g_app.normalFont = CreateFontIndirectW(&metrics.lfMessageFont);
-        LOGFONTW titleLog = metrics.lfMessageFont;
-        titleLog.lfHeight = -24;
-        titleLog.lfWeight = FW_SEMIBOLD;
-        g_app.titleFont = CreateFontIndirectW(&titleLog);
-        LOGFONTW metricLog = metrics.lfMessageFont;
-        metricLog.lfHeight = -15;
-        metricLog.lfWeight = FW_SEMIBOLD;
-        g_app.metricFont = CreateFontIndirectW(&metricLog);
-
-        g_app.windowBrush = CreateSolidBrush(MainBackground);
-        g_app.panelBrush = CreateSolidBrush(PanelBackground);
-        g_app.inputBrush = CreateSolidBrush(InputBackground);
-
-        g_app.title = MakeControl(0, WC_STATICW, L"窗口足迹 Lite", SS_LEFT, 0, window, g_app.titleFont);
-        g_app.status = MakeControl(0, WC_STATICW, L"● 运行中", SS_LEFT, 0, window, g_app.metricFont);
-        g_app.statusDetail = MakeControl(0, WC_STATICW, L"", SS_LEFT, 0, window, g_app.normalFont);
-        g_app.capture = MakeControl(0, WC_BUTTONW, L"立即记录", BS_OWNERDRAW | WS_TABSTOP, IdCapture, window, g_app.normalFont);
-        g_app.pause = MakeControl(0, WC_BUTTONW, L"暂停", BS_OWNERDRAW | WS_TABSTOP, IdPause, window, g_app.normalFont);
-        g_app.open = MakeControl(0, WC_BUTTONW, L"打开目录", BS_OWNERDRAW | WS_TABSTOP, IdOpen, window, g_app.normalFont);
-        g_app.preview = MakeControl(0, WC_BUTTONW, L"预览", BS_OWNERDRAW | WS_TABSTOP, IdPreview, window, g_app.normalFont);
-
-        g_app.settingsTitle = MakeControl(0, WC_STATICW, L"记录设置", SS_LEFT, 0, window, g_app.metricFont);
-        g_app.intervalLabel = MakeControl(0, WC_STATICW, L"记录频率", SS_LEFT, 0, window, g_app.normalFont);
-        g_app.interval = MakeControl(0, WC_EDITW, L"", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER, IdInterval, window, g_app.normalFont);
-        g_app.intervalSuffix = MakeControl(0, WC_STATICW, L"分钟", SS_LEFT, 0, window, g_app.normalFont);
-
-        g_app.retentionLabel = MakeControl(0, WC_STATICW, L"自动清理", SS_LEFT, 0, window, g_app.normalFont);
-        g_app.retention = MakeControl(0, WC_EDITW, L"", ES_NUMBER | ES_AUTOHSCROLL | WS_BORDER, IdRetention, window, g_app.normalFont);
-        g_app.retentionSuffix = MakeControl(0, WC_STATICW, L"天（0 表示永久）", SS_LEFT, 0, window, g_app.normalFont);
-
-        g_app.startup = MakeControl(0, WC_BUTTONW, L"登录后自动启动", BS_OWNERDRAW | WS_TABSTOP, IdStartup, window, g_app.normalFont);
-        g_app.blockEndSession = MakeControl(0, WC_BUTTONW, L"阻止关机、重启和注销", BS_OWNERDRAW | WS_TABSTOP, IdBlockEndSession, window, g_app.normalFont);
-        g_app.pathLabel = MakeControl(0, WC_STATICW, L"记录位置", SS_LEFT, 0, window, g_app.normalFont);
-        g_app.path = MakeControl(0, WC_EDITW, g_app.recordsRoot.c_str(), ES_READONLY | ES_AUTOHSCROLL | WS_BORDER, 0, window, g_app.normalFont);
-
-        WriteNumber(g_app.interval, g_app.settings.intervalMinutes);
-        WriteNumber(g_app.retention, g_app.settings.retentionDays);
-        Button_SetCheck(g_app.startup, IsStartupEnabled() ? BST_CHECKED : BST_UNCHECKED);
-        Button_SetCheck(g_app.blockEndSession, g_app.settings.blockEndSession ? BST_CHECKED : BST_UNCHECKED);
-        SetCapturingUi(false);
-        UpdateRecentSummary();
-        LayoutMain(window);
-    }
-
-    void SaveEditSetting(int id)
-    {
-        if (id == IdInterval)
+        if (item == ItemInterval)
         {
             const int value = ReadNumber(g_app.interval, 1, 1440, g_app.settings.intervalMinutes);
+            const bool changed = value != g_app.settings.intervalMinutes;
             g_app.settings.intervalMinutes = value;
             WriteNumber(g_app.interval, value);
             if (g_app.normalMode)
                 SaveInterval(value);
-            SetCaptureTimer();
-            SetCapturingUi(false);
-            UpdateRecentSummary();
+            if (changed)
+                SetCaptureTimer();
+            RefreshStatusText();
         }
-        else if (id == IdRetention)
+        else if (item == ItemRetention)
         {
             const int value = ReadNumber(g_app.retention, 0, 3650, g_app.settings.retentionDays);
             g_app.settings.retentionDays = value;
@@ -924,6 +968,173 @@ namespace
             if (g_app.normalMode)
                 SaveRetention(value);
         }
+        InvalidateRect(g_app.window, nullptr, FALSE);
+    }
+
+    void TogglePause()
+    {
+        g_app.paused = !g_app.paused;
+        SetCaptureTimer();
+        SetState(g_app.paused ? RunState::Paused : RunState::Running);
+        RebuildLayout();
+        InvalidateRect(g_app.window, nullptr, FALSE);
+        if (!g_app.paused)
+            RequestCapture();
+    }
+
+    void Activate(Item item)
+    {
+        switch (item)
+        {
+        case ItemCapture:
+            if (g_app.layout.capture.enabled)
+                RequestCapture();
+            break;
+        case ItemPause:
+            TogglePause();
+            break;
+        case ItemStartup:
+            g_app.startupEnabled = !g_app.startupEnabled;
+            if (g_app.normalMode)
+            {
+                SetStartupEnabled(g_app.startupEnabled);
+                g_app.startupEnabled = IsStartupEnabled();
+            }
+            InvalidateRect(g_app.window, nullptr, FALSE);
+            break;
+        case ItemBlockEndSession:
+            g_app.settings.blockEndSession = !g_app.settings.blockEndSession;
+            if (g_app.normalMode)
+                SaveBlockEndSession(g_app.settings.blockEndSession);
+            ApplyShutdownProtection();
+            InvalidateRect(g_app.window, nullptr, FALSE);
+            break;
+        case ItemOpen:
+            OpenFolder(g_app.recordsRoot);
+            break;
+        case ItemPreview:
+            ShowPreviewWindow(g_app.window, g_app.recordsRoot, false, g_app.lastSnapshot);
+            break;
+        default:
+            break;
+        }
+    }
+
+    void MoveFocus(int delta)
+    {
+        const int count = static_cast<int>(_countof(FocusOrder));
+        int current = -1;
+        const HWND focused = GetFocus();
+        if (focused == g_app.interval)
+            current = 2;
+        else if (focused == g_app.retention)
+            current = 3;
+        else
+        {
+            for (int index = 0; index < count; ++index)
+            {
+                if (FocusOrder[index] == g_app.focus)
+                {
+                    current = index;
+                    break;
+                }
+            }
+        }
+
+        int next = current < 0 ? (delta > 0 ? 0 : count - 1) : (current + delta + count) % count;
+        const Item target = FocusOrder[next];
+        if (target == ItemInterval || target == ItemRetention)
+        {
+            g_app.focus = ItemNone;
+            HWND edit = target == ItemInterval ? g_app.interval : g_app.retention;
+            SetFocus(edit);
+            SendMessageW(edit, EM_SETSEL, 0, -1);
+        }
+        else
+        {
+            g_app.focus = target;
+            SetFocus(g_app.window);
+        }
+        InvalidateRect(g_app.window, nullptr, FALSE);
+    }
+
+    LRESULT CALLBACK EditProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
+    {
+        if (message == WM_KEYDOWN && (wParam == VK_TAB || wParam == VK_RETURN))
+        {
+            SendMessageW(GetParent(window), EditKeyMessage, wParam, reinterpret_cast<LPARAM>(window));
+            return 0;
+        }
+        if (message == WM_CHAR && (wParam == VK_TAB || wParam == VK_RETURN))
+            return 0; // 吞掉，避免单行 EDIT 发出提示音
+        if (message == WM_SETFOCUS || message == WM_KILLFOCUS)
+        {
+            // 焦点下划线由父窗口绘制，需要同步重画。
+            LRESULT result = CallWindowProcW(g_editBaseProc, window, message, wParam, lParam);
+            InvalidateRect(GetParent(window), nullptr, FALSE);
+            return result;
+        }
+        return CallWindowProcW(g_editBaseProc, window, message, wParam, lParam);
+    }
+
+    HWND CreateEdit(HWND parent, DWORD extraStyle)
+    {
+        HWND edit = CreateWindowExW(0, WC_EDITW, L"",
+            WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | extraStyle,
+            0, 0, 0, 0, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+        if (edit == nullptr)
+            return nullptr;
+        if (g_editBaseProc == nullptr)
+            g_editBaseProc = reinterpret_cast<WNDPROC>(GetWindowLongPtrW(edit, GWLP_WNDPROC));
+        SetWindowLongPtrW(edit, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(EditProc));
+        return edit;
+    }
+
+    void ApplyFontsToEdits()
+    {
+        HFONT font = g_app.metrics.Font(TextStyle::Body);
+        for (HWND edit : { g_app.interval, g_app.retention, g_app.path })
+        {
+            if (edit != nullptr)
+                SendMessageW(edit, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
+        }
+    }
+
+    void ApplyWindowTheme()
+    {
+        const Palette& palette = CurrentPalette();
+        ApplyImmersiveDarkMode(g_app.window, palette.dark);
+        ApplyRoundedCorners(g_app.window);
+        if (g_app.inputBrush != nullptr && g_app.inputBrushColor != palette.inputBackground)
+        {
+            DeleteObject(g_app.inputBrush);
+            g_app.inputBrush = nullptr;
+        }
+        if (g_app.inputBrush == nullptr)
+        {
+            g_app.inputBrush = CreateSolidBrush(palette.inputBackground);
+            g_app.inputBrushColor = palette.inputBackground;
+        }
+        RefreshPreviewTheme();
+    }
+
+    void CreateMainControls(HWND window)
+    {
+        g_app.metrics.Reset(DpiForWindowCompat(window));
+        g_app.interval = CreateEdit(window, ES_NUMBER);
+        g_app.retention = CreateEdit(window, ES_NUMBER);
+        g_app.path = CreateEdit(window, ES_READONLY);
+        ApplyFontsToEdits();
+
+        WriteNumber(g_app.interval, g_app.settings.intervalMinutes);
+        WriteNumber(g_app.retention, g_app.settings.retentionDays);
+        SetWindowTextW(g_app.path, g_app.recordsRoot.c_str());
+        g_app.startupEnabled = g_app.normalMode && IsStartupEnabled();
+
+        ApplyWindowTheme();
+        UpdateMetrics(nullptr);
+        SetState(g_app.paused ? RunState::Paused : RunState::Running);
+        RebuildLayout();
     }
 
     void FinishSmokeTest()
@@ -942,106 +1153,20 @@ namespace
         }
         else
         {
-            if (g_app.previewSmoke && g_previewWindow != nullptr)
+            HWND previewWindow = PreviewWindowHandle();
+            if (g_app.previewSmoke && previewWindow != nullptr)
             {
-                auto* preview = reinterpret_cast<PreviewState*>(GetWindowLongPtrW(g_previewWindow, GWLP_USERDATA));
-                if (preview != nullptr)
-                {
-                    if (!preview->record.windows.empty())
-                    {
-                        int smokeSelection = 1;
-                        for (size_t index = 0; index < preview->record.windows.size(); ++index)
-                        {
-                            if (!preview->record.windows[index].explorerTabs.empty())
-                            {
-                                smokeSelection = static_cast<int>(index) + 1;
-                                break;
-                            }
-                        }
-                        SendMessageW(preview->windowList, LB_SETCURSEL, smokeSelection, 0);
-                        LoadPreviewSelection(preview, smokeSelection);
-                        UpdateWindow(g_previewWindow);
-                    }
-                    std::ostringstream layout;
-                    layout << "record-count=" << preview->entries.size()
-                        << "\r\nwindow-items=" << SendMessageW(preview->windowList, LB_GETCOUNT, 0, 0)
-                        << "\r\nselected-window=" << preview->selectedWindow
-                        << "\r\nselected-image=" << (!preview->currentImagePath.empty())
-                        << "\r\nraw-windows-text=false\r\n";
-                    WriteUtf8File(Combine(g_app.recordsRoot, L"preview-smoke-layout.txt"), layout.str());
-                }
+                SelectPreviewSmokeItem();
+                UpdateWindow(previewWindow);
+                WriteUtf8File(Combine(g_app.recordsRoot, L"preview-smoke-layout.txt"), PreviewSmokeSummary());
             }
-            const HWND capturedWindow = g_app.previewSmoke && g_previewWindow != nullptr ? g_previewWindow : g_app.window;
-            CaptureWindowImage(capturedWindow, Combine(g_app.recordsRoot, g_app.previewSmoke ? L"preview-smoke.jpg" : L"ui-smoke.jpg"));
-            WriteUtf8File(Combine(g_app.recordsRoot, g_app.previewSmoke ? L"preview-smoke-ok.txt" : L"ui-smoke-ok.txt"), "ok\r\n");
+            const HWND captured = g_app.previewSmoke && previewWindow != nullptr ? previewWindow : g_app.window;
+            CaptureWindowImage(captured, Combine(g_app.recordsRoot,
+                g_app.previewSmoke ? L"preview-smoke.jpg" : L"ui-smoke.jpg"));
+            WriteUtf8File(Combine(g_app.recordsRoot,
+                g_app.previewSmoke ? L"preview-smoke-ok.txt" : L"ui-smoke-ok.txt"), "ok\r\n");
         }
         DestroyWindow(g_app.window);
-    }
-
-    void DrawRoundedBox(HDC dc, const RECT& rectangle, COLORREF fill, COLORREF outline, int radius)
-    {
-        HBRUSH brush = CreateSolidBrush(fill);
-        HPEN pen = CreatePen(PS_SOLID, 1, outline);
-        HGDIOBJ oldBrush = SelectObject(dc, brush);
-        HGDIOBJ oldPen = SelectObject(dc, pen);
-        RoundRect(dc, rectangle.left, rectangle.top, rectangle.right, rectangle.bottom, radius, radius);
-        SelectObject(dc, oldBrush);
-        SelectObject(dc, oldPen);
-        DeleteObject(brush);
-        DeleteObject(pen);
-    }
-
-    void DrawOwnerControl(const DRAWITEMSTRUCT* item)
-    {
-        if (item == nullptr)
-            return;
-
-        const bool isToggle = item->CtlID == IdStartup || item->CtlID == IdBlockEndSession;
-        const bool disabled = (item->itemState & ODS_DISABLED) != 0;
-        const bool pressed = (item->itemState & ODS_SELECTED) != 0;
-        RECT bounds = item->rcItem;
-        SetBkMode(item->hDC, TRANSPARENT);
-
-        wchar_t text[128]{};
-        GetWindowTextW(item->hwndItem, text, _countof(text));
-
-        if (isToggle)
-        {
-            FillRect(item->hDC, &bounds, g_app.panelBrush);
-            const bool checked = Button_GetCheck(item->hwndItem) == BST_CHECKED;
-            const int trackTop = bounds.top + (bounds.bottom - bounds.top - 20) / 2;
-            RECT track{ bounds.left + 2, trackTop, bounds.left + 40, trackTop + 20 };
-            DrawRoundedBox(item->hDC, track,
-                checked ? AccentBlue : RGB(79, 79, 86),
-                checked ? AccentBlue : RGB(92, 92, 99), 20);
-
-            const int knobLeft = checked ? track.right - 18 : track.left + 2;
-            HBRUSH knob = CreateSolidBrush(RGB(250, 250, 250));
-            HGDIOBJ oldBrush = SelectObject(item->hDC, knob);
-            HGDIOBJ oldPen = SelectObject(item->hDC, GetStockObject(NULL_PEN));
-            Ellipse(item->hDC, knobLeft, track.top + 2, knobLeft + 16, track.bottom - 2);
-            SelectObject(item->hDC, oldPen);
-            SelectObject(item->hDC, oldBrush);
-            DeleteObject(knob);
-
-            RECT textRect{ bounds.left + 52, bounds.top, bounds.right, bounds.bottom };
-            SetTextColor(item->hDC, disabled ? RGB(110, 110, 116) : PrimaryText);
-            DrawTextW(item->hDC, text, -1, &textRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
-            return;
-        }
-
-        COLORREF fill = item->CtlID == IdCapture ? AccentBlue : RGB(46, 46, 51);
-        COLORREF outline = item->CtlID == IdCapture ? AccentBlue : RGB(62, 62, 68);
-        if (pressed)
-            fill = item->CtlID == IdCapture ? RGB(42, 126, 218) : RGB(38, 38, 43);
-        if (disabled)
-        {
-            fill = RGB(42, 42, 46);
-            outline = RGB(50, 50, 54);
-        }
-        DrawRoundedBox(item->hDC, bounds, fill, outline, 10);
-        SetTextColor(item->hDC, disabled ? RGB(120, 120, 126) : PrimaryText);
-        DrawTextW(item->hDC, text, -1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
     }
 
     LRESULT CALLBACK MainWindowProc(HWND window, UINT message, WPARAM wParam, LPARAM lParam)
@@ -1053,152 +1178,268 @@ namespace
             CreateMainControls(window);
             ApplyShutdownProtection();
             SetCaptureTimer();
+            SetTimer(window, TickTimer, 1000, nullptr);
             if (g_app.normalMode)
                 RequestCapture();
             if (g_app.previewSmoke)
                 PostMessageW(window, ShowRecoveryMessage, FALSE, 0);
             if (!g_app.normalMode)
-                SetTimer(window, SmokeTimer, g_app.previewSmoke ? 4500 : 1200, nullptr);
+                SetTimer(window, SmokeTimer, g_app.previewSmoke ? 4500 : 1500, nullptr);
             return 0;
+
         case WM_SIZE:
-            LayoutMain(window);
+            RebuildLayout();
+            ClampScroll();
+            RebuildLayout();
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
+
         case WM_GETMINMAXINFO:
         {
             auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
-            limits->ptMinTrackSize.x = 780;
-            limits->ptMinTrackSize.y = 410;
+            const int dpi = static_cast<int>(g_app.metrics.Dpi());
+            limits->ptMinTrackSize.x = MulDiv(720, dpi, 96);
+            limits->ptMinTrackSize.y = MulDiv(480, dpi, 96);
             return 0;
         }
+
+        case WM_DPICHANGED:
+        {
+            g_app.metrics.Reset(HIWORD(wParam));
+            ApplyFontsToEdits();
+            const RECT* suggested = reinterpret_cast<const RECT*>(lParam);
+            SetWindowPos(window, nullptr, suggested->left, suggested->top,
+                suggested->right - suggested->left, suggested->bottom - suggested->top,
+                SWP_NOZORDER | SWP_NOACTIVATE);
+            RebuildLayout();
+            ClampScroll();
+            RebuildLayout();
+            InvalidateRect(window, nullptr, TRUE);
+            return 0;
+        }
+
+        case WM_SETTINGCHANGE:
+            if (IsImmersiveColorSetChange(message, lParam))
+            {
+                RefreshPaletteFromSystem();
+                ApplyWindowTheme();
+                InvalidateRect(window, nullptr, TRUE);
+                return 0;
+            }
+            break;
+
         case WM_ERASEBKGND:
-        {
-            RECT client{};
-            GetClientRect(window, &client);
-            FillRect(reinterpret_cast<HDC>(wParam), &client, g_app.windowBrush ? g_app.windowBrush : reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH)));
-            return 1;
-        }
+            return 1; // 全部由 WM_PAINT 的离屏缓冲绘制
+
         case WM_PAINT:
-        {
-            PAINTSTRUCT paint{};
-            HDC dc = BeginPaint(window, &paint);
-            RECT client{};
-            GetClientRect(window, &client);
-            FillRect(dc, &client, g_app.windowBrush);
-            RECT settingsPanel{ 20, 96, client.right - 20, 238 };
-            RECT pathPanel{ 20, 248, client.right - 20, client.bottom - 20 };
-            DrawRoundedBox(dc, settingsPanel, PanelBackground, PanelBackground, 16);
-            DrawRoundedBox(dc, pathPanel, PanelBackground, PanelBackground, 16);
-            EndPaint(window, &paint);
+            PaintMain(window);
             return 0;
-        }
-        case WM_DRAWITEM:
-            DrawOwnerControl(reinterpret_cast<DRAWITEMSTRUCT*>(lParam));
-            return TRUE;
+
+        case WM_CTLCOLOREDIT:
         case WM_CTLCOLORSTATIC:
         {
+            const Palette& palette = CurrentPalette();
             HDC dc = reinterpret_cast<HDC>(wParam);
-            HWND control = reinterpret_cast<HWND>(lParam);
-            SetBkMode(dc, TRANSPARENT);
-            if (control == g_app.path)
-            {
-                SetTextColor(dc, PrimaryText);
-                SetBkColor(dc, InputBackground);
-                return reinterpret_cast<LRESULT>(g_app.inputBrush);
-            }
-            if (control == g_app.status)
-                SetTextColor(dc, StatusGreen);
-            else if (control == g_app.title || control == g_app.settingsTitle || control == g_app.pathLabel)
-                SetTextColor(dc, PrimaryText);
-            else
-                SetTextColor(dc, SecondaryText);
-
-            const bool inPanel = control == g_app.settingsTitle || control == g_app.intervalLabel
-                || control == g_app.intervalSuffix || control == g_app.retentionLabel
-                || control == g_app.retentionSuffix || control == g_app.pathLabel;
-            return reinterpret_cast<LRESULT>(inPanel ? g_app.panelBrush : g_app.windowBrush);
-        }
-        case WM_CTLCOLOREDIT:
-        {
-            HDC dc = reinterpret_cast<HDC>(wParam);
-            SetTextColor(dc, PrimaryText);
-            SetBkColor(dc, InputBackground);
+            const bool readOnly = reinterpret_cast<HWND>(lParam) == g_app.path;
+            SetTextColor(dc, readOnly ? palette.textSecondary : palette.textPrimary);
+            SetBkColor(dc, palette.inputBackground);
             return reinterpret_cast<LRESULT>(g_app.inputBrush);
         }
+
+        case WM_MOUSEMOVE:
+        {
+            POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (g_app.draggingScroll)
+            {
+                const Layout& layout = g_app.layout;
+                const int trackHeight = layout.scrollTrack.bottom - layout.scrollTrack.top;
+                const int thumbHeight = layout.scrollThumb.bottom - layout.scrollThumb.top;
+                const int travel = (std::max)(1, trackHeight - thumbHeight);
+                const int overflow = (std::max)(0, layout.contentHeight - g_app.viewportHeight);
+                g_app.scrollY = g_app.dragScrollOrigin +
+                    MulDiv(point.y - g_app.dragOrigin, overflow, travel);
+                ClampScroll();
+                RebuildLayout();
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            const Item hit = HitTest(point);
+            if (hit != g_app.hot)
+            {
+                g_app.hot = hit;
+                TrackMouseLeave(window);
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_MOUSELEAVE:
+            if (g_app.hot != ItemNone)
+            {
+                g_app.hot = ItemNone;
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+
+        case WM_SETCURSOR:
+            if (LOWORD(lParam) == HTCLIENT && g_app.hot != ItemNone && g_app.hot != ItemScrollThumb)
+            {
+                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                return TRUE;
+            }
+            break;
+
+        case WM_LBUTTONDOWN:
+        {
+            POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            const Item hit = HitTest(point);
+            if (hit == ItemScrollThumb)
+            {
+                g_app.draggingScroll = true;
+                g_app.dragOrigin = point.y;
+                g_app.dragScrollOrigin = g_app.scrollY;
+                SetCapture(window);
+                return 0;
+            }
+            if (hit != ItemNone)
+            {
+                g_app.pressed = hit;
+                g_app.focus = hit;
+                SetFocus(window);
+                SetCapture(window);
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            else
+            {
+                g_app.focus = ItemNone;
+                SetFocus(window);
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_LBUTTONUP:
+        {
+            POINT point{ GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            if (g_app.draggingScroll)
+            {
+                g_app.draggingScroll = false;
+                ReleaseCapture();
+                InvalidateRect(window, nullptr, FALSE);
+                return 0;
+            }
+            const Item pressed = g_app.pressed;
+            g_app.pressed = ItemNone;
+            if (pressed != ItemNone)
+            {
+                ReleaseCapture();
+                InvalidateRect(window, nullptr, FALSE);
+                if (HitTest(point) == pressed)
+                    Activate(pressed);
+            }
+            return 0;
+        }
+
+        case WM_MOUSEWHEEL:
+            ScrollBy(-GET_WHEEL_DELTA_WPARAM(wParam) * Sc(64) / WHEEL_DELTA);
+            return 0;
+
+        case WM_KEYDOWN:
+            if (wParam == VK_TAB)
+            {
+                MoveFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+                return 0;
+            }
+            if (wParam == VK_SPACE || wParam == VK_RETURN)
+            {
+                if (g_app.focus != ItemNone)
+                    Activate(g_app.focus);
+                return 0;
+            }
+            if (wParam == VK_NEXT) { ScrollBy(g_app.viewportHeight - Sc(40)); return 0; }
+            if (wParam == VK_PRIOR) { ScrollBy(-(g_app.viewportHeight - Sc(40))); return 0; }
+            if (wParam == VK_HOME) { ScrollBy(-g_app.layout.contentHeight); return 0; }
+            if (wParam == VK_END) { ScrollBy(g_app.layout.contentHeight); return 0; }
+            if (wParam == VK_ESCAPE) { ShowWindow(window, SW_MINIMIZE); return 0; }
+            break;
+
+        case EditKeyMessage:
+        {
+            HWND edit = reinterpret_cast<HWND>(lParam);
+            SaveEditSetting(edit == g_app.interval ? ItemInterval : ItemRetention);
+            if (wParam == VK_TAB)
+            {
+                g_app.focus = edit == g_app.interval ? ItemInterval : ItemRetention;
+                MoveFocus(GetKeyState(VK_SHIFT) < 0 ? -1 : 1);
+            }
+            else
+            {
+                g_app.focus = ItemNone;
+                SetFocus(window);
+                InvalidateRect(window, nullptr, FALSE);
+            }
+            return 0;
+        }
+
+        case WM_COMMAND:
+            if (HIWORD(wParam) == EN_KILLFOCUS)
+            {
+                HWND edit = reinterpret_cast<HWND>(lParam);
+                if (edit == g_app.interval)
+                    SaveEditSetting(ItemInterval);
+                else if (edit == g_app.retention)
+                    SaveEditSetting(ItemRetention);
+            }
+            return 0;
+
         case WM_TIMER:
             if (wParam == CaptureTimer)
                 RequestCapture();
             else if (wParam == SmokeTimer)
                 FinishSmokeTest();
-            return 0;
-        case WM_COMMAND:
-        {
-            const int id = LOWORD(wParam);
-            const int notification = HIWORD(wParam);
-            if ((id == IdInterval || id == IdRetention) && notification == EN_KILLFOCUS)
+            else if (wParam == TickTimer)
             {
-                SaveEditSetting(id);
-                return 0;
+                if (g_app.state == RunState::Running && g_app.nextCaptureTick != 0)
+                {
+                    RefreshStatusText();
+                    InvalidateRect(window, &g_app.layout.statusDetail, FALSE);
+                }
             }
-            if (notification != BN_CLICKED)
-                break;
+            return 0;
 
-            if (id == IdCapture)
-                RequestCapture();
-            else if (id == IdPause)
-            {
-                g_app.paused = !g_app.paused;
-                SetWindowTextW(g_app.pause, g_app.paused ? L"继续" : L"暂停");
-                SetCaptureTimer();
-                SetCapturingUi(false);
-                if (!g_app.paused)
-                    RequestCapture();
-            }
-            else if (id == IdOpen)
-                OpenFolder(g_app.recordsRoot);
-            else if (id == IdPreview)
-                ShowPreview(false, g_app.lastSnapshot);
-            else if (id == IdStartup)
-            {
-                const bool checked = Button_GetCheck(g_app.startup) != BST_CHECKED;
-                Button_SetCheck(g_app.startup, checked ? BST_CHECKED : BST_UNCHECKED);
-                InvalidateRect(g_app.startup, nullptr, TRUE);
-                if (g_app.normalMode)
-                    SetStartupEnabled(checked);
-            }
-            else if (id == IdBlockEndSession)
-            {
-                const bool checked = Button_GetCheck(g_app.blockEndSession) != BST_CHECKED;
-                Button_SetCheck(g_app.blockEndSession, checked ? BST_CHECKED : BST_UNCHECKED);
-                InvalidateRect(g_app.blockEndSession, nullptr, TRUE);
-                g_app.settings.blockEndSession = checked;
-                if (g_app.normalMode)
-                    SaveBlockEndSession(g_app.settings.blockEndSession);
-                ApplyShutdownProtection();
-            }
-            return 0;
-        }
         case CaptureDoneMessage:
         {
             std::unique_ptr<CaptureResult> result(reinterpret_cast<CaptureResult*>(lParam));
             g_app.captureRunning = false;
-            SetCapturingUi(false);
-            UpdateRecentSummary(result.get());
+            UpdateMetrics(result.get());
+            SetCaptureTimer();
+            SetState(g_app.paused ? RunState::Paused : RunState::Running);
+            if (!result->warnings.empty())
+                g_app.statusDetail += L"  ·  " + std::to_wstring(result->warnings.size()) + L" 项读取受限";
+            RebuildLayout();
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
+
         case CaptureFailedMessage:
         {
             std::unique_ptr<std::wstring> error(reinterpret_cast<std::wstring*>(lParam));
             g_app.captureRunning = false;
-            SetCapturingUi(false);
-            SetWindowTextW(g_app.statusDetail, error->c_str());
+            SetState(RunState::Failed);
+            g_app.statusDetail = CollapseWhitespace(*error);
+            RebuildLayout();
+            InvalidateRect(window, nullptr, FALSE);
             return 0;
         }
+
         case ShowRecoveryMessage:
         {
-            const std::wstring requested = g_app.session.lastSnapshotPath.empty() ? g_app.lastSnapshot : g_app.session.lastSnapshotPath;
-            ShowPreview(wParam != FALSE, requested);
+            const std::wstring requested = g_app.session.lastSnapshotPath.empty()
+                ? g_app.lastSnapshot : g_app.session.lastSnapshotPath;
+            ShowPreviewWindow(window, g_app.recordsRoot, wParam != FALSE, requested);
             return 0;
         }
+
         case WM_QUERYENDSESSION:
             if (g_app.settings.blockEndSession)
             {
@@ -1206,6 +1447,7 @@ namespace
                 return FALSE;
             }
             return TRUE;
+
         case WM_ENDSESSION:
             if (wParam && g_app.normalMode && !g_app.settings.blockEndSession)
             {
@@ -1213,26 +1455,28 @@ namespace
                 g_app.cleanExitWritten = true;
             }
             return 0;
+
         case WM_CLOSE:
             DestroyWindow(window);
             return 0;
+
         case WM_DESTROY:
             KillTimer(window, CaptureTimer);
             KillTimer(window, SmokeTimer);
+            KillTimer(window, TickTimer);
             ShutdownBlockReasonDestroy(window);
-            if (g_previewWindow != nullptr)
-                DestroyWindow(g_previewWindow);
+            ClosePreviewWindow();
             if (g_app.normalMode && !g_app.cleanExitWritten)
             {
                 MarkCleanExit();
                 g_app.cleanExitWritten = true;
             }
-            if (g_app.normalFont) DeleteObject(g_app.normalFont);
-            if (g_app.titleFont) DeleteObject(g_app.titleFont);
-            if (g_app.metricFont) DeleteObject(g_app.metricFont);
-            if (g_app.windowBrush) DeleteObject(g_app.windowBrush);
-            if (g_app.panelBrush) DeleteObject(g_app.panelBrush);
-            if (g_app.inputBrush) DeleteObject(g_app.inputBrush);
+            if (g_app.inputBrush != nullptr)
+            {
+                DeleteObject(g_app.inputBrush);
+                g_app.inputBrush = nullptr;
+            }
+            g_app.metrics.Release();
             PostQuitMessage(0);
             return 0;
         }
@@ -1277,24 +1521,19 @@ namespace
         mainClass.hInstance = instance;
         mainClass.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
         mainClass.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        mainClass.hbrBackground = reinterpret_cast<HBRUSH>(GetStockObject(BLACK_BRUSH));
+        mainClass.hbrBackground = nullptr; // 背景全部由离屏缓冲绘制
         mainClass.lpszClassName = MainClassName;
         mainClass.hIconSm = mainClass.hIcon;
         if (!RegisterClassExW(&mainClass) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS)
             return false;
-
-        WNDCLASSEXW previewClass = mainClass;
-        previewClass.lpfnWndProc = PreviewWindowProc;
-        previewClass.lpszClassName = PreviewClassName;
-        previewClass.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_WINDOW + 1);
-        return RegisterClassExW(&previewClass) != 0 || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+        return RegisterPreviewClass(instance);
     }
 }
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
 {
-    SetProcessDPIAware();
-    INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_STANDARD_CLASSES | ICC_UPDOWN_CLASS };
+    EnablePerMonitorDpi();
+    INITCOMMONCONTROLSEX controls{ sizeof(controls), ICC_STANDARD_CLASSES };
     InitCommonControlsEx(&controls);
     GdiplusStartupInput gdiplusInput;
     GdiplusStartup(&g_gdiplusToken, &gdiplusInput, nullptr);
@@ -1304,7 +1543,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     if (captureWindowIndex >= 0 && captureWindowIndex + 2 < static_cast<int>(arguments.size()))
     {
         const auto raw = _wcstoui64(arguments[static_cast<size_t>(captureWindowIndex + 1)].c_str(), nullptr, 0);
-        const int result = CaptureWindowImage(reinterpret_cast<HWND>(static_cast<ULONG_PTR>(raw)), arguments[static_cast<size_t>(captureWindowIndex + 2)]);
+        const int result = CaptureWindowImage(reinterpret_cast<HWND>(static_cast<ULONG_PTR>(raw)),
+            arguments[static_cast<size_t>(captureWindowIndex + 2)]);
         GdiplusShutdown(g_gdiplusToken);
         return result;
     }
@@ -1332,12 +1572,22 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     const int uiSmokeIndex = ArgumentIndex(arguments, L"--ui-smoke");
     const int previewSmokeIndex = ArgumentIndex(arguments, L"--preview-smoke");
     const int shutdownSmokeIndex = ArgumentIndex(arguments, L"--shutdown-smoke");
-    const int smokeIndex = uiSmokeIndex >= 0 ? uiSmokeIndex : (previewSmokeIndex >= 0 ? previewSmokeIndex : shutdownSmokeIndex);
+    const int smokeIndex = uiSmokeIndex >= 0 ? uiSmokeIndex
+        : (previewSmokeIndex >= 0 ? previewSmokeIndex : shutdownSmokeIndex);
 
     g_app.normalMode = smokeIndex < 0;
     g_app.previewSmoke = previewSmokeIndex >= 0;
     g_app.shutdownSmoke = shutdownSmokeIndex >= 0;
     g_app.settings = LoadSettings();
+
+    // 冒烟测试可以固定配色，方便逐一核对浅色与深色两套外观。
+    if (!g_app.normalMode)
+    {
+        if (HasArgument(arguments, L"--force-light"))
+            SetPaletteOverride(1);
+        else if (HasArgument(arguments, L"--force-dark"))
+            SetPaletteOverride(2);
+    }
 
     HANDLE mutex = nullptr;
     if (g_app.normalMode)
@@ -1381,15 +1631,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
         return 3;
     }
 
+    // 创建前先按主屏 DPI 缩放默认尺寸，高 DPI 下窗口不会显得过小。
+    const UINT initialDpi = DpiForWindowCompat(nullptr);
     HWND window = CreateWindowExW(
         0,
         MainClassName,
         L"窗口足迹 Lite",
-        WS_OVERLAPPEDWINDOW,
+        WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        860,
-        430,
+        MulDiv(900, static_cast<int>(initialDpi), 96),
+        MulDiv(840, static_cast<int>(initialDpi), 96),
         nullptr,
         nullptr,
         instance,
