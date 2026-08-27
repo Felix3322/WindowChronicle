@@ -1,5 +1,7 @@
 # Window Chronicle
 
+> A tool to prevent the loss of all work due to accidental power outages/blue screens, with no way to recover it. It can only provide some recovered impressions, not restore windows.
+
 **English** · [简体中文](README.zh-CN.md)
 
 <p align="center">
