@@ -1,6 +1,7 @@
 using Microsoft.Win32;
 using System.Globalization;
 using System.Management;
+using WindowChronicle.Localization;
 
 namespace WindowChronicle;
 
@@ -9,6 +10,8 @@ internal sealed class ChronicleSettings
     internal int CaptureIntervalMinutes { get; set; } = 5;
     internal int RetentionDays { get; set; }
     internal bool BlockEndSession { get; set; }
+    internal bool MinimizeToTray { get; set; } = true;
+    internal AppLanguage Language { get; set; } = AppLanguage.Auto;
 }
 
 internal static class SettingsStore
@@ -17,6 +20,8 @@ internal static class SettingsStore
     private const string IntervalName = "CaptureIntervalMinutes";
     private const string RetentionName = "RetentionDays";
     private const string BlockName = "BlockEndSession";
+    private const string TrayName = "MinimizeToTray";
+    private const string LanguageName = "Language";
 
     internal static ChronicleSettings Load()
     {
@@ -27,6 +32,8 @@ internal static class SettingsStore
             settings.CaptureIntervalMinutes = ReadInt(key, IntervalName, 5, 1, 1440);
             settings.RetentionDays = ReadInt(key, RetentionName, 0, 0, 3650);
             settings.BlockEndSession = ReadInt(key, BlockName, 0, 0, 1) != 0;
+            settings.MinimizeToTray = ReadInt(key, TrayName, 1, 0, 1) != 0;
+            settings.Language = (AppLanguage)ReadInt(key, LanguageName, 0, 0, 2);
         }
         catch (Exception ex)
         {
@@ -38,6 +45,8 @@ internal static class SettingsStore
     internal static void SaveInterval(int minutes) => WriteInt(IntervalName, Math.Clamp(minutes, 1, 1440));
     internal static void SaveRetention(int days) => WriteInt(RetentionName, Math.Clamp(days, 0, 3650));
     internal static void SaveBlockEndSession(bool enabled) => WriteInt(BlockName, enabled ? 1 : 0);
+    internal static void SaveMinimizeToTray(bool enabled) => WriteInt(TrayName, enabled ? 1 : 0);
+    internal static void SaveLanguage(AppLanguage language) => WriteInt(LanguageName, (int)language);
 
     private static int ReadInt(RegistryKey? key, string name, int fallback, int minimum, int maximum)
     {

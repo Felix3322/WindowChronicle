@@ -1,31 +1,36 @@
-# 窗口足迹（WinUI）
+# Window Chronicle (WinUI)
 
-本地 C# WinUI 3 窗口记录器。默认启动后立即记录一次，之后每 5 分钟记录；频率可在界面中改为 1–1440 分钟。
+The WinUI 3 edition. It captures once at startup and then every 5 minutes by default;
+the interval is configurable from 1 to 1440 minutes in the interface.
 
-每次记录包含：
+Each record contains:
 
-- 完整虚拟桌面截图；
-- 每个可见、有标题的顶层窗口标题、进程名、进程命令行、位置和独立截图；
-- 文件资源管理器每个 Tab 的路径与选中状态；
-- `windows.txt` 和结构化 `snapshot.json`。
+- a full virtual-desktop screenshot;
+- for every visible top-level window with a title: the title, process name, process
+  command line, bounds and an individual screenshot;
+- the path and selection state of every File Explorer tab;
+- `windows.txt` plus a structured `snapshot.json`.
 
-界面还提供：立即记录、暂停、登录自启动、历史保留天数、任意记录预览，以及“阻止关机 / 重启 / 注销”开关。
+The interface also offers: capture now, pause, start at sign-in, retention in days,
+close to the notification area, a language switch (English / 简体中文), the record
+browser for any past snapshot, and the "block shutdown / restart / sign-out" switch.
 
-## 使用
+## Running
 
-直接运行 `WindowChronicle.exe`。它是 x64 自包含单文件，不读取系统级 .NET 安装或注册，因此不会再因全局 .NET 注册异常弹出“未找到 .NET”。首次运行会复制到：
+Run `WindowChronicle.exe`. It is a self-contained x64 single file and does not read
+or depend on a machine-wide .NET installation. On first run it copies itself to:
 
 ```text
 %LOCALAPPDATA%\WindowChronicle\App\WindowChronicle.exe
 ```
 
-记录保存在：
+Records are written to:
 
 ```text
 %LOCALAPPDATA%\WindowChronicle\Records\yyyy-MM-dd\yyyyMMdd-HHmmss-fff\
 ```
 
-每次记录目录包含：
+Each record directory contains:
 
 ```text
 desktop-full.jpg
@@ -34,29 +39,53 @@ snapshot.json
 windows\window_*.jpg
 ```
 
-若上次运行未正常结束，下次启动会立即弹出“异常恢复”预览，并显示最近一次记录。正常启动可从“预览记录”选择任意历史快照。
+If the previous run did not exit cleanly, the next launch opens the record browser in
+recovery mode on the most recent snapshot. Otherwise "Browse records" opens it on any
+snapshot you pick.
 
-## 设置说明
+## Interface structure
 
-- 历史保留天数为 `0` 时永久保留；大于 `0` 时，每次成功记录后删除日期早于保留窗口的日目录。
-- “阻止关机 / 重启 / 注销”默认关闭。开启后程序会拒绝普通的 Windows 会话结束请求并注册可见的阻止原因；用户选择强制关机、系统关键关机、断电和蓝屏仍无法被应用阻止。
-- 磁盘剩余空间低于 512 MB 时保留标题、命令行和路径，但跳过截图。
-- 某些受保护进程的命令行可能因访问权限而为空；安全桌面、DRM 内容、部分最小化窗口也可能无法截图，状态会写入 `snapshot.json`。
+- `MainWindow.xaml` / `PreviewWindow.xaml` hold the entire layout; the code-behind only
+  handles window chrome, the notification area, and forwarding events.
+- `Themes/Tokens.xaml` holds the design tokens. Colours reference the built-in Fluent
+  theme brushes, so light, dark and high-contrast need no extra branches.
+- `ViewModels/` holds the observable state; `Localization/LocalizedStrings.cs` holds the
+  string table. Adding a language means adding one column there.
 
-## 兼容性
+## Settings notes
 
-- Windows x64；最低目标 Windows 10 2004（19041）。
-- 资源管理器多 Tab 记录需要带 Tab 的 Windows 11 文件资源管理器；旧版资源管理器按窗口记录路径。
-- .NET 8 与 Windows App SDK 2.4 已嵌入 EXE。
+- A retention of `0` keeps records forever; above `0`, day folders older than the
+  window are deleted after each successful capture.
+- "Close to the notification area" is on by default: closing the window hides it and
+  recording continues. Turn it off to make the close button exit the app.
+- "Block shutdown / restart / sign-out" is off by default. When on, the app refuses
+  ordinary Windows end-session requests and registers a visible block reason. A user's
+  forced shutdown, a critical system shutdown, power loss and bug checks cannot be
+  blocked by an application.
+- Below 512 MB of free disk space, titles, command lines and paths are still recorded
+  but screenshots are skipped.
+- Some protected processes may report an empty command line; the secure desktop,
+  DRM-protected content and certain minimized windows may not be capturable. The
+  outcome is recorded in `snapshot.json`.
 
-需要更老系统时使用纯原生 C++/Win32 的 `WindowChronicleLite.exe`；Lite 不需要 .NET、WinUI、Windows App Runtime 或 VC++ Redistributable。
+## Compatibility
 
-## 构建
+- Windows x64, minimum target Windows 10 2004 (19041).
+- Multi-tab Explorer recording needs the tabbed File Explorer in Windows 11; older
+  Explorer versions record one path per window.
+- .NET 8 and Windows App SDK 2.4 are embedded in the EXE.
 
-安装 .NET 8 SDK 后运行：
+For older systems use `WindowChronicleLite.exe`, which is pure native C++/Win32 and
+needs no .NET, WinUI, Windows App Runtime or VC++ Redistributable.
+
+## Building
+
+With the .NET 8 SDK installed:
 
 ```powershell
 .\build.ps1
 ```
 
-`Test-StandaloneExe.ps1` 会把成品单独复制到项目外的空目录，并把 `DOTNET_ROOT` 指向不存在的位置后启动界面，用来防止重新引入框架依赖问题。
+`Test-StandaloneExe.ps1` copies the built executable to an empty directory outside the
+project, points `DOTNET_ROOT` at a path that does not exist, and launches the interface.
+It exists to catch a reintroduced framework dependency.

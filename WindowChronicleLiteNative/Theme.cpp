@@ -626,6 +626,26 @@ namespace Chronicle::Ui
             graphics.DrawPath(&pen, &shield);
             break;
         }
+        case Glyph::Globe:
+        {
+            graphics.DrawEllipse(&pen, px(0.12f), py(0.12f), size * 0.76f, size * 0.76f);
+            graphics.DrawEllipse(&pen, px(0.34f), py(0.12f), size * 0.32f, size * 0.76f);
+            graphics.DrawLine(&pen, px(0.15f), py(0.34f), px(0.85f), py(0.34f));
+            graphics.DrawLine(&pen, px(0.15f), py(0.66f), px(0.85f), py(0.66f));
+            break;
+        }
+        case Glyph::Tray:
+        {
+            GraphicsPath tray;
+            BuildRoundedPath(tray, RectF(px(0.10f), py(0.20f), size * 0.80f, size * 0.60f), size * 0.10f);
+            graphics.DrawPath(&pen, &tray);
+            graphics.DrawLine(&pen, px(0.10f), py(0.58f), px(0.34f), py(0.58f));
+            graphics.DrawLine(&pen, px(0.34f), py(0.58f), px(0.40f), py(0.70f));
+            graphics.DrawLine(&pen, px(0.40f), py(0.70f), px(0.60f), py(0.70f));
+            graphics.DrawLine(&pen, px(0.60f), py(0.70f), px(0.66f), py(0.58f));
+            graphics.DrawLine(&pen, px(0.66f), py(0.58f), px(0.90f), py(0.58f));
+            break;
+        }
         case Glyph::None:
             break;
         }
@@ -691,6 +711,61 @@ namespace Chronicle::Ui
             return;
         const DWORD round = 2; // DWMWCP_ROUND
         setAttribute(window, 33, &round, sizeof(round)); // DWMWA_WINDOW_CORNER_PREFERENCE
+    }
+
+    HICON CreateAppIcon(int size, COLORREF background, COLORREF foreground)
+    {
+        if (size < 8)
+            size = 8;
+
+        // 用 top-down 32bpp DIB 当画布，正 stride 直接交给 GDI+ 包装。
+        BITMAPINFO info{};
+        info.bmiHeader.biSize = sizeof(info.bmiHeader);
+        info.bmiHeader.biWidth = size;
+        info.bmiHeader.biHeight = -size;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        info.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        HDC screen = GetDC(nullptr);
+        HBITMAP colorBitmap = CreateDIBSection(screen, &info, DIB_RGB_COLORS, &bits, nullptr, 0);
+        ReleaseDC(nullptr, screen);
+        if (colorBitmap == nullptr || bits == nullptr)
+        {
+            if (colorBitmap != nullptr)
+                DeleteObject(colorBitmap);
+            return nullptr;
+        }
+
+        ZeroMemory(bits, static_cast<size_t>(size) * size * 4);
+        {
+            Bitmap canvas(size, size, size * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
+            Graphics graphics(&canvas);
+            graphics.SetSmoothingMode(SmoothingModeAntiAlias);
+            graphics.SetPixelOffsetMode(PixelOffsetModeHalf);
+
+            const float inset = size * 0.04f;
+            const RectF plate(inset, inset, size - inset * 2.0f, size - inset * 2.0f);
+            FillRoundedRect(graphics, plate, size * 0.24f, background);
+
+            RectF glyph = plate;
+            glyph.Inflate(-size * 0.22f, -size * 0.22f);
+            DrawGlyph(graphics, Glyph::Camera, glyph, foreground, (std::max)(1.0f, size / 16.0f));
+        }
+
+        // 32bpp 图标的掩码位图内容会被忽略，但 ICONINFO 仍要求提供一张。
+        HBITMAP maskBitmap = CreateBitmap(size, size, 1, 1, nullptr);
+        ICONINFO iconInfo{};
+        iconInfo.fIcon = TRUE;
+        iconInfo.hbmMask = maskBitmap;
+        iconInfo.hbmColor = colorBitmap;
+        HICON icon = CreateIconIndirect(&iconInfo);
+
+        DeleteObject(colorBitmap);
+        if (maskBitmap != nullptr)
+            DeleteObject(maskBitmap);
+        return icon;
     }
 
     bool IsImmersiveColorSetChange(UINT message, LPARAM lParam)

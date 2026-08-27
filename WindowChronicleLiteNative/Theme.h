@@ -92,7 +92,9 @@ namespace Chronicle::Ui
         Settings,
         Trash,
         Power,
-        Shield
+        Shield,
+        Globe,
+        Tray
     };
 
     bool SystemUsesDarkTheme();
@@ -172,6 +174,10 @@ namespace Chronicle::Ui
     void ApplyImmersiveDarkMode(HWND window, bool dark);
     void ApplyRoundedCorners(HWND window);
     bool IsImmersiveColorSetChange(UINT message, LPARAM lParam);
+
+    // 应用图标由 GDI+ 现画：强调色圆角方块 + 相机轮廓，和界面里的标记同源。
+    // 调用方拥有返回的 HICON，用完需 DestroyIcon。
+    HICON CreateAppIcon(int size, COLORREF background, COLORREF foreground);
 
     // 双缓冲 ---------------------------------------------------------------
     class BufferedPaint

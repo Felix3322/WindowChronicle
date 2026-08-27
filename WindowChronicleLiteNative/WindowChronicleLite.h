@@ -77,6 +77,8 @@ namespace Chronicle
         int intervalMinutes = 5;
         int retentionDays = 0;
         bool blockEndSession = false;
+        bool minimizeToTray = true;
+        int language = 0; // 0 = 跟随系统，1 = English，2 = 简体中文
     };
 
     struct SessionInfo
@@ -107,6 +109,8 @@ namespace Chronicle
     void SaveInterval(int minutes);
     void SaveRetention(int days);
     void SaveBlockEndSession(bool enabled);
+    void SaveMinimizeToTray(bool enabled);
+    void SaveLanguage(int language);
     bool IsStartupEnabled();
     void SetStartupEnabled(bool enabled);
     void EnsureStartupPreference();

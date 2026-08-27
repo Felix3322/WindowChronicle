@@ -1,5 +1,6 @@
 #include "WindowChronicleLite.h"
 #include "Theme.h"
+#include "Strings.h"
 #include "UiShared.h"
 
 #include <commctrl.h>
@@ -29,17 +30,26 @@ using namespace Gdiplus;
 namespace
 {
     constexpr wchar_t MainClassName[] = L"WindowChronicleLiteNativeWindow";
+    // 窗口标题刻意不本地化：品牌名，同时也是外部定位窗口的稳定标识。
+    constexpr wchar_t MainWindowTitle[] = L"Window Chronicle Lite";
 
     constexpr UINT CaptureDoneMessage = WM_APP + 1;
     constexpr UINT CaptureFailedMessage = WM_APP + 2;
     constexpr UINT ShowRecoveryMessage = WM_APP + 3;
     constexpr UINT EditKeyMessage = WM_APP + 4;
+    constexpr UINT TrayCallbackMessage = WM_APP + 5;
 
     constexpr UINT_PTR CaptureTimer = 1;
     constexpr UINT_PTR SmokeTimer = 2;
     constexpr UINT_PTR TickTimer = 3;
 
-    // 可交互元素。数值同时用作焦点序号的标识。
+    constexpr UINT TrayIconId = 1;
+    constexpr UINT TrayMenuShow = 3001;
+    constexpr UINT TrayMenuCapture = 3002;
+    constexpr UINT TrayMenuPause = 3003;
+    constexpr UINT TrayMenuExit = 3004;
+    constexpr UINT LanguageMenuBase = 3100;
+
     enum Item
     {
         ItemNone = 0,
@@ -48,16 +58,20 @@ namespace
         ItemInterval,
         ItemRetention,
         ItemStartup,
+        ItemTray,
         ItemBlockEndSession,
         ItemOpen,
         ItemPreview,
+        ItemLanguage,
         ItemScrollThumb
     };
 
     const Item FocusOrder[] = {
         ItemCapture, ItemPause, ItemInterval, ItemRetention,
-        ItemStartup, ItemBlockEndSession, ItemOpen, ItemPreview
+        ItemStartup, ItemTray, ItemBlockEndSession, ItemOpen, ItemPreview, ItemLanguage
     };
+
+    constexpr int SettingRowCount = 5;
 
     enum class RunState
     {
@@ -76,6 +90,8 @@ namespace
         Glyph glyph = Glyph::None;
         bool accent = false;
         bool enabled = true;
+        bool chevron = false;
+        RECT chevronBox{};
     };
 
     struct MetricBox
@@ -93,8 +109,8 @@ namespace
         RECT icon{};
         RECT title{};
         RECT subtitle{};
-        RECT control{};   // 输入框外框或开关轨道
-        RECT suffix{};    // “分钟”“天”等单位文字
+        RECT control{};
+        RECT suffix{};
     };
 
     struct Layout
@@ -102,6 +118,7 @@ namespace
         RECT headerMark{};
         RECT headerTitle{};
         RECT headerSubtitle{};
+        ButtonBox language;
 
         RECT statusCard{};
         RECT statusDot{};
@@ -113,7 +130,7 @@ namespace
         MetricBox metrics[4]{};
 
         RECT settingsHeading{};
-        SettingRow rows[4]{};
+        SettingRow rows[SettingRowCount]{};
 
         RECT storageHeading{};
         RECT storageCard{};
@@ -141,6 +158,8 @@ namespace
         Metrics metrics;
         HBRUSH inputBrush = nullptr;
         COLORREF inputBrushColor = CLR_INVALID;
+        HICON largeIcon = nullptr;
+        HICON smallIcon = nullptr;
 
         Layout layout;
         Item hot = ItemNone;
@@ -168,7 +187,11 @@ namespace
         bool normalMode = true;
         bool shutdownSmoke = false;
         bool previewSmoke = false;
+        bool traySmoke = false;
         bool cleanExitWritten = false;
+        bool trayIconAdded = false;
+        bool trayHintShown = false;
+        bool exiting = false;
         ULONGLONG nextCaptureTick = 0;
     };
 
@@ -226,26 +249,23 @@ namespace
         SetWindowTextW(edit, text);
     }
 
-    std::wstring LastPart(const std::wstring& path)
-    {
-        const size_t position = path.find_last_of(L"\\/");
-        return position == std::wstring::npos ? path : path.substr(position + 1);
-    }
-
-    std::wstring FormatCountdown(ULONGLONG targetTick)
+    std::wstring FormatCountdownText(ULONGLONG targetTick)
     {
         const ULONGLONG now = GetTickCount64();
         if (targetTick <= now)
-            return L"即将开始";
+            return S(Str::CountdownSoon);
         const unsigned long long remaining = (targetTick - now + 999) / 1000;
-        const unsigned long long minutes = remaining / 60;
-        const unsigned long long seconds = remaining % 60;
-        wchar_t text[64]{};
-        if (minutes > 0)
-            _snwprintf_s(text, _TRUNCATE, L"%llu 分 %02llu 秒后", minutes, seconds);
-        else
-            _snwprintf_s(text, _TRUNCATE, L"%llu 秒后", seconds);
-        return text;
+        return FormatCountdown(remaining / 60, remaining % 60);
+    }
+
+    Str LanguageLabel(int language)
+    {
+        switch (language)
+        {
+        case 1: return Str::LanguageEnglish;
+        case 2: return Str::LanguageChinese;
+        default: return Str::LanguageAuto;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -268,25 +288,25 @@ namespace
         switch (g_app.state)
         {
         case RunState::Capturing:
-            g_app.statusTitle = L"正在记录";
-            g_app.statusDetail = L"正在保存当前桌面、窗口与资源管理器标签";
+            g_app.statusTitle = S(Str::StatusCapturing);
+            g_app.statusDetail = S(Str::DetailCapturing);
             return;
         case RunState::Paused:
-            g_app.statusTitle = L"已暂停";
-            g_app.statusDetail = L"定时记录已停止，随时可以继续";
+            g_app.statusTitle = S(Str::StatusPaused);
+            g_app.statusDetail = S(Str::DetailPaused);
             return;
         case RunState::Failed:
-            g_app.statusTitle = L"上次记录失败";
+            g_app.statusTitle = S(Str::StatusFailed);
             // 详情由失败回调写入，这里不覆盖。
             return;
         case RunState::Running:
             break;
         }
 
-        g_app.statusTitle = L"记录中";
-        std::wstring detail = L"每 " + std::to_wstring(g_app.settings.intervalMinutes) + L" 分钟自动保存";
+        g_app.statusTitle = S(Str::StatusRecording);
+        std::wstring detail = Format(Str::DetailEveryMinutes, g_app.settings.intervalMinutes);
         if (g_app.nextCaptureTick != 0)
-            detail += L"  ·  下次 " + FormatCountdown(g_app.nextCaptureTick);
+            detail += Format(Str::DetailNextIn, FormatCountdownText(g_app.nextCaptureTick));
         g_app.statusDetail = detail;
     }
 
@@ -323,7 +343,7 @@ namespace
         const auto history = ListHistory(g_app.recordsRoot, 1);
         if (history.empty())
         {
-            g_app.metricValues[0] = L"尚无";
+            g_app.metricValues[0] = S(Str::MetricNone);
             g_app.metricValues[1] = L"—";
             g_app.metricValues[2] = L"—";
             g_app.metricValues[3] = L"—";
@@ -368,7 +388,7 @@ namespace
             }
             catch (...)
             {
-                auto message = std::make_unique<std::wstring>(L"未知错误");
+                auto message = std::make_unique<std::wstring>(S(Str::ValueUnknown));
                 PostMessageW(target, CaptureFailedMessage, 0, reinterpret_cast<LPARAM>(message.release()));
             }
         }).detach();
@@ -378,7 +398,126 @@ namespace
     {
         ShutdownBlockReasonDestroy(g_app.window);
         if (g_app.settings.blockEndSession)
-            ShutdownBlockReasonCreate(g_app.window, L"窗口足迹正在保护当前工作现场。请先在应用中关闭此开关。");
+            ShutdownBlockReasonCreate(g_app.window, S(Str::ShutdownBlockReason));
+    }
+
+    // ------------------------------------------------------------------
+    // 通知区域
+    // ------------------------------------------------------------------
+    // 冒烟测试也需要真正把图标放进通知区域，才能验证关闭到托盘的行为。
+    bool TrayAllowed() { return g_app.normalMode || g_app.traySmoke; }
+
+    void FillTrayData(NOTIFYICONDATAW& data)
+    {
+        ZeroMemory(&data, sizeof(data));
+        data.cbSize = sizeof(data);
+        data.hWnd = g_app.window;
+        data.uID = TrayIconId;
+    }
+
+    void AddTrayIcon()
+    {
+        if (g_app.trayIconAdded || !TrayAllowed() || g_app.window == nullptr)
+            return;
+        NOTIFYICONDATAW data{};
+        FillTrayData(data);
+        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+        data.uCallbackMessage = TrayCallbackMessage;
+        data.hIcon = g_app.smallIcon;
+        wcsncpy_s(data.szTip, MainWindowTitle, _TRUNCATE);
+        g_app.trayIconAdded = Shell_NotifyIconW(NIM_ADD, &data) != FALSE;
+    }
+
+    void RemoveTrayIcon()
+    {
+        if (!g_app.trayIconAdded)
+            return;
+        NOTIFYICONDATAW data{};
+        FillTrayData(data);
+        Shell_NotifyIconW(NIM_DELETE, &data);
+        g_app.trayIconAdded = false;
+    }
+
+    void UpdateTrayIcon()
+    {
+        if (!g_app.trayIconAdded)
+            return;
+        NOTIFYICONDATAW data{};
+        FillTrayData(data);
+        data.uFlags = NIF_ICON | NIF_TIP;
+        data.hIcon = g_app.smallIcon;
+        wcsncpy_s(data.szTip, MainWindowTitle, _TRUNCATE);
+        Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+
+    void ShowTrayHint()
+    {
+        if (!g_app.trayIconAdded || g_app.trayHintShown)
+            return;
+        NOTIFYICONDATAW data{};
+        FillTrayData(data);
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_NONE;
+        wcsncpy_s(data.szInfoTitle, S(Str::TrayStillRecording), _TRUNCATE);
+        wcsncpy_s(data.szInfo, S(Str::TrayStillRecordingText), _TRUNCATE);
+        if (Shell_NotifyIconW(NIM_MODIFY, &data))
+            g_app.trayHintShown = true;
+    }
+
+    void RestoreFromTray()
+    {
+        ShowWindow(g_app.window, SW_SHOW);
+        ShowWindow(g_app.window, SW_RESTORE);
+        SetForegroundWindow(g_app.window);
+    }
+
+    void HideToTray()
+    {
+        AddTrayIcon();
+        ShowWindow(g_app.window, SW_HIDE);
+        ShowTrayHint();
+    }
+
+    void RebuildIcons();
+    void TogglePause();
+
+    void ShowTrayMenu()
+    {
+        HMENU menu = CreatePopupMenu();
+        if (menu == nullptr)
+            return;
+        AppendMenuW(menu, MF_STRING, TrayMenuShow, S(Str::TrayShow));
+        AppendMenuW(menu, MF_STRING, TrayMenuCapture, S(Str::TrayCaptureNow));
+        AppendMenuW(menu, MF_STRING, TrayMenuPause, S(g_app.paused ? Str::ButtonResume : Str::ButtonPause));
+        AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+        AppendMenuW(menu, MF_STRING, TrayMenuExit, S(Str::TrayExit));
+
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        // 不置前台的话，菜单在别处点击时不会消失。
+        SetForegroundWindow(g_app.window);
+        const int choice = TrackPopupMenu(menu, TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+            cursor.x, cursor.y, 0, g_app.window, nullptr);
+        DestroyMenu(menu);
+
+        switch (choice)
+        {
+        case TrayMenuShow:
+            RestoreFromTray();
+            break;
+        case TrayMenuCapture:
+            RequestCapture();
+            break;
+        case TrayMenuPause:
+            TogglePause();
+            break;
+        case TrayMenuExit:
+            g_app.exiting = true;
+            DestroyWindow(g_app.window);
+            break;
+        default:
+            break;
+        }
     }
 
     // ------------------------------------------------------------------
@@ -388,9 +527,12 @@ namespace
     {
         const int iconSize = Sc(16);
         const int gap = button.glyph == Glyph::None ? 0 : Sc(8);
+        const int chevronSize = button.chevron ? Sc(12) : 0;
+        const int chevronGap = button.chevron ? Sc(6) : 0;
         const int padding = Sc(16);
         const SIZE textSize = MeasureLabel(dc, button.label, g_app.metrics.Font(TextStyle::Body));
-        const int contentWidth = iconSize * (button.glyph == Glyph::None ? 0 : 1) + gap + textSize.cx;
+        const int contentWidth = (button.glyph == Glyph::None ? 0 : iconSize) + gap
+            + static_cast<int>(textSize.cx) + chevronGap + chevronSize;
         const int width = (std::max)(minimumWidth, contentWidth + padding * 2);
 
         button.bounds = MakeRect(left, top, width, height);
@@ -400,15 +542,19 @@ namespace
             ? RECT{ 0, 0, 0, 0 }
             : MakeRect(contentLeft, centerY - iconSize / 2, iconSize, iconSize);
         const int textLeft = contentLeft + (button.glyph == Glyph::None ? 0 : iconSize + gap);
-        button.text = RECT{ textLeft, top, textLeft + textSize.cx, top + height };
+        button.text = RECT{ textLeft, top, textLeft + static_cast<int>(textSize.cx), top + height };
+        button.chevronBox = button.chevron
+            ? MakeRect(button.text.right + chevronGap, centerY - chevronSize / 2, chevronSize, chevronSize)
+            : RECT{ 0, 0, 0, 0 };
     }
 
     int ButtonWidth(HDC dc, const ButtonBox& button, int minimumWidth)
     {
         const int iconSize = button.glyph == Glyph::None ? 0 : Sc(16);
         const int gap = button.glyph == Glyph::None ? 0 : Sc(8);
+        const int chevron = button.chevron ? Sc(18) : 0;
         const SIZE textSize = MeasureLabel(dc, button.label, g_app.metrics.Font(TextStyle::Body));
-        return (std::max)(minimumWidth, iconSize + gap + static_cast<int>(textSize.cx) + Sc(32));
+        return (std::max)(minimumWidth, iconSize + gap + static_cast<int>(textSize.cx) + chevron + Sc(32));
     }
 
     void LayoutSettingRow(HDC dc, SettingRow& row, int left, int top, int width, int height,
@@ -423,7 +569,8 @@ namespace
         const int controlRight = left + width - padding;
         int suffixWidth = 0;
         if (!suffix.empty())
-            suffixWidth = MeasureLabel(dc, suffix, g_app.metrics.Font(TextStyle::Body)).cx + Sc(8);
+            suffixWidth = static_cast<int>(MeasureLabel(dc, suffix,
+                g_app.metrics.Font(TextStyle::Body)).cx) + Sc(8);
 
         row.suffix = RECT{ controlRight - suffixWidth + Sc(8), top, controlRight, top + height };
         const int controlLeft = controlRight - suffixWidth - controlWidth;
@@ -474,10 +621,19 @@ namespace
         // 页眉 -----------------------------------------------------------
         const int markSize = Sc(36);
         layout.headerMark = MakeRect(left, y, markSize, markSize);
+
+        layout.language.label = S(LanguageLabel(g_app.settings.language));
+        layout.language.glyph = Glyph::Globe;
+        layout.language.chevron = true;
+        layout.language.accent = false;
+        layout.language.enabled = true;
+        const int languageWidth = ButtonWidth(dc, layout.language, Sc(112));
+        LayoutButton(dc, layout.language, left + contentWidth - languageWidth, y + Sc(2), Sc(32), languageWidth);
+
         layout.headerTitle = RECT{ left + markSize + Sc(14), y - Sc(1),
-            left + contentWidth, y + Sc(21) };
+            layout.language.bounds.left - Sc(16), y + Sc(21) };
         layout.headerSubtitle = RECT{ left + markSize + Sc(14), y + Sc(20),
-            left + contentWidth, y + markSize + Sc(2) };
+            layout.language.bounds.left - Sc(16), y + markSize + Sc(2) };
         y += markSize + Sc(18);
 
         // 状态卡 ---------------------------------------------------------
@@ -486,18 +642,18 @@ namespace
         const int dotSize = Sc(10);
         layout.statusDot = MakeRect(left + Sc(22), y + Sc(28), dotSize, dotSize);
 
-        layout.capture.label = L"立即记录";
+        layout.capture.label = S(Str::ButtonCaptureNow);
         layout.capture.glyph = Glyph::Camera;
         layout.capture.accent = true;
         layout.capture.enabled = g_app.state != RunState::Capturing && !g_app.paused;
-        layout.pause.label = g_app.paused ? L"继续" : L"暂停";
+        layout.pause.label = S(g_app.paused ? Str::ButtonResume : Str::ButtonPause);
         layout.pause.glyph = g_app.paused ? Glyph::Play : Glyph::Pause;
         layout.pause.accent = false;
         layout.pause.enabled = true;
 
         const int buttonHeight = Sc(36);
-        const int pauseWidth = ButtonWidth(dc, layout.pause, Sc(92));
-        const int captureWidth = ButtonWidth(dc, layout.capture, Sc(124));
+        const int pauseWidth = ButtonWidth(dc, layout.pause, Sc(96));
+        const int captureWidth = ButtonWidth(dc, layout.capture, Sc(128));
         const int buttonTop = y + (statusHeight - buttonHeight) / 2;
         const int buttonsRight = left + contentWidth - Sc(20);
         LayoutButton(dc, layout.pause, buttonsRight - pauseWidth, buttonTop, buttonHeight, pauseWidth);
@@ -533,14 +689,16 @@ namespace
 
         const int rowHeight = Sc(62);
         const int rowGap = Sc(4);
-        LayoutSettingRow(dc, layout.rows[0], left, y, contentWidth, rowHeight, L"分钟", Sc(76));
+        LayoutSettingRow(dc, layout.rows[0], left, y, contentWidth, rowHeight, S(Str::UnitMinutes), Sc(76));
         y += rowHeight + rowGap;
-        LayoutSettingRow(dc, layout.rows[1], left, y, contentWidth, rowHeight, L"天", Sc(76));
+        LayoutSettingRow(dc, layout.rows[1], left, y, contentWidth, rowHeight, S(Str::UnitDays), Sc(76));
         y += rowHeight + rowGap;
-        LayoutSettingRow(dc, layout.rows[2], left, y, contentWidth, rowHeight, L"", Sc(44));
-        y += rowHeight + rowGap;
-        LayoutSettingRow(dc, layout.rows[3], left, y, contentWidth, rowHeight, L"", Sc(44));
-        y += rowHeight + Sc(22);
+        for (int index = 2; index < SettingRowCount; ++index)
+        {
+            LayoutSettingRow(dc, layout.rows[index], left, y, contentWidth, rowHeight, L"", Sc(44));
+            y += rowHeight + (index + 1 == SettingRowCount ? 0 : rowGap);
+        }
+        y += Sc(22);
 
         // 存储 -----------------------------------------------------------
         layout.storageHeading = RECT{ left, y, left + contentWidth, y + Sc(24) };
@@ -550,13 +708,13 @@ namespace
         layout.storageCard = MakeRect(left, y, contentWidth, storageHeight);
         layout.storageTitle = RECT{ left + Sc(16), y + Sc(14), left + contentWidth - Sc(16), y + Sc(36) };
 
-        layout.open.label = L"打开目录";
+        layout.open.label = S(Str::ButtonOpenFolder);
         layout.open.glyph = Glyph::Folder;
-        layout.preview.label = L"浏览记录";
+        layout.preview.label = S(Str::ButtonBrowse);
         layout.preview.glyph = Glyph::Eye;
         const int storageButtonHeight = Sc(32);
-        const int openWidth = ButtonWidth(dc, layout.open, Sc(104));
-        const int previewWidth = ButtonWidth(dc, layout.preview, Sc(104));
+        const int openWidth = ButtonWidth(dc, layout.open, Sc(108));
+        const int previewWidth = ButtonWidth(dc, layout.preview, Sc(108));
         const int storageButtonTop = y + Sc(56);
         const int storageRight = left + contentWidth - Sc(16);
         LayoutButton(dc, layout.preview, storageRight - previewWidth, storageButtonTop, storageButtonHeight,
@@ -629,13 +787,17 @@ namespace
         const Layout& layout = g_app.layout;
         if (layout.scrollVisible && Contains(layout.scrollThumb, point))
             return ItemScrollThumb;
+        if (Contains(layout.language.bounds, point))
+            return ItemLanguage;
         if (layout.capture.enabled && Contains(layout.capture.bounds, point))
             return ItemCapture;
         if (Contains(layout.pause.bounds, point))
             return ItemPause;
-        if (Contains(layout.rows[2].control, point) || Contains(layout.rows[2].bounds, point))
+        if (Contains(layout.rows[2].bounds, point))
             return ItemStartup;
-        if (Contains(layout.rows[3].control, point) || Contains(layout.rows[3].bounds, point))
+        if (Contains(layout.rows[3].bounds, point))
+            return ItemTray;
+        if (Contains(layout.rows[4].bounds, point))
             return ItemBlockEndSession;
         if (Contains(layout.open.bounds, point))
             return ItemOpen;
@@ -697,10 +859,12 @@ namespace
         }
 
         const float radius = static_cast<float>(Sc(6));
+        const float strokeWidth = static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f;
         FillRoundedRectWithStroke(graphics, ToRectF(button.bounds), radius, fill, stroke);
         if (button.glyph != Glyph::None)
-            DrawGlyph(graphics, button.glyph, ToRectF(button.icon), foreground,
-                static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f);
+            DrawGlyph(graphics, button.glyph, ToRectF(button.icon), foreground, strokeWidth);
+        if (button.chevron)
+            DrawGlyph(graphics, Glyph::Chevron, ToRectF(button.chevronBox), foreground, strokeWidth);
         if (g_app.focus == id)
             DrawFocusRing(graphics, button.bounds, palette, surroundColor, Sc(6));
     }
@@ -775,13 +939,14 @@ namespace
     void PaintShapes(Graphics& graphics, const Palette& palette)
     {
         const Layout& layout = g_app.layout;
+        const float strokeWidth = static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f;
 
         // 页眉标记
         FillRoundedRect(graphics, ToRectF(layout.headerMark), static_cast<float>(Sc(9)), palette.accent);
         RECT markGlyph = layout.headerMark;
         InflateRect(&markGlyph, -Sc(9), -Sc(9));
-        DrawGlyph(graphics, Glyph::Camera, ToRectF(markGlyph), palette.textOnAccent,
-            static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.5f);
+        DrawGlyph(graphics, Glyph::Camera, ToRectF(markGlyph), palette.textOnAccent, strokeWidth * 1.07f);
+        DrawButtonShape(graphics, layout.language, ItemLanguage, palette, palette.windowBackground);
 
         // 状态卡
         DrawCardShape(graphics, layout.statusCard, palette);
@@ -801,22 +966,27 @@ namespace
         {
             DrawCardShape(graphics, layout.metrics[index].bounds, palette);
             DrawGlyph(graphics, metricGlyphs[index], ToRectF(layout.metrics[index].icon), palette.accent,
-                static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f);
+                strokeWidth);
         }
 
         // 设置行
-        const Glyph rowGlyphs[4] = { Glyph::Clock, Glyph::Trash, Glyph::Power, Glyph::Shield };
-        const bool switchStates[4] = { false, false, g_app.startupEnabled, g_app.settings.blockEndSession };
-        for (int index = 0; index < 4; ++index)
+        const Glyph rowGlyphs[SettingRowCount] = {
+            Glyph::Clock, Glyph::Trash, Glyph::Power, Glyph::Tray, Glyph::Shield
+        };
+        const bool switchStates[SettingRowCount] = {
+            false, false, g_app.startupEnabled, g_app.settings.minimizeToTray, g_app.settings.blockEndSession
+        };
+        const Item switchItems[SettingRowCount] = {
+            ItemNone, ItemNone, ItemStartup, ItemTray, ItemBlockEndSession
+        };
+        for (int index = 0; index < SettingRowCount; ++index)
         {
             const SettingRow& row = layout.rows[index];
-            const bool hot = (index == 2 && g_app.hot == ItemStartup) ||
-                (index == 3 && g_app.hot == ItemBlockEndSession);
+            const bool hot = switchItems[index] != ItemNone && g_app.hot == switchItems[index];
             FillRoundedRectWithStroke(graphics, ToRectF(row.bounds), static_cast<float>(Sc(6)),
                 hot ? Blend(palette.subtleHover, palette.cardBackground, 0.55) : palette.cardBackground,
                 palette.cardStroke);
-            DrawGlyph(graphics, rowGlyphs[index], ToRectF(row.icon), palette.textSecondary,
-                static_cast<float>(g_app.metrics.Dpi()) / 96.0f * 1.4f);
+            DrawGlyph(graphics, rowGlyphs[index], ToRectF(row.icon), palette.textSecondary, strokeWidth);
 
             if (index < 2)
             {
@@ -825,8 +995,8 @@ namespace
             }
             else
             {
-                DrawSwitchShape(graphics, row.control, switchStates[index],
-                    index == 2 ? ItemStartup : ItemBlockEndSession, palette, palette.cardBackground);
+                DrawSwitchShape(graphics, row.control, switchStates[index], switchItems[index],
+                    palette, palette.cardBackground);
             }
         }
 
@@ -857,10 +1027,11 @@ namespace
     {
         const Layout& layout = g_app.layout;
 
-        DrawLabel(dc, L"窗口足迹 Lite", g_app.metrics.Font(TextStyle::Subtitle), layout.headerTitle,
+        DrawLabel(dc, S(Str::AppName), g_app.metrics.Font(TextStyle::Subtitle), layout.headerTitle,
             palette.textPrimary, TextLeft | TextBottom | TextEllipsis);
-        DrawLabel(dc, L"本机工作现场定时记录器", g_app.metrics.Font(TextStyle::Caption), layout.headerSubtitle,
+        DrawLabel(dc, S(Str::AppSubtitle), g_app.metrics.Font(TextStyle::Caption), layout.headerSubtitle,
             palette.textTertiary, TextLeft | TextTop | TextEllipsis);
+        DrawButtonText(dc, layout.language, ItemLanguage, palette);
 
         DrawLabel(dc, g_app.statusTitle, g_app.metrics.Font(TextStyle::BodyLarge), layout.statusTitle,
             palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
@@ -869,55 +1040,56 @@ namespace
         DrawButtonText(dc, layout.capture, ItemCapture, palette);
         DrawButtonText(dc, layout.pause, ItemPause, palette);
 
-        const wchar_t* metricLabels[4] = { L"最近记录", L"窗口", L"截图", L"Explorer Tab" };
-        const wchar_t* metricHints[4] = { L"本机时间", L"可见顶层窗口", L"含一张全桌面", L"所有标签路径" };
+        const Str metricLabels[4] = {
+            Str::MetricLastCapture, Str::MetricWindows, Str::MetricScreenshots, Str::MetricTabs
+        };
+        const Str metricHints[4] = {
+            Str::MetricHintLocalTime, Str::MetricHintTopLevel, Str::MetricHintDesktop, Str::MetricHintTabPaths
+        };
         for (int index = 0; index < 4; ++index)
         {
             const MetricBox& metric = layout.metrics[index];
-            DrawLabel(dc, metricLabels[index], g_app.metrics.Font(TextStyle::Caption), metric.label,
+            DrawLabel(dc, S(metricLabels[index]), g_app.metrics.Font(TextStyle::Caption), metric.label,
                 palette.textSecondary, TextLeft | TextMiddle | TextEllipsis);
             DrawLabel(dc, g_app.metricValues[index], g_app.metrics.Font(TextStyle::Numeric), metric.value,
                 palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
-            DrawLabel(dc, metricHints[index], g_app.metrics.Font(TextStyle::Caption), metric.hint,
+            DrawLabel(dc, S(metricHints[index]), g_app.metrics.Font(TextStyle::Caption), metric.hint,
                 palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
         }
 
-        DrawLabel(dc, L"记录设置", g_app.metrics.Font(TextStyle::BodyStrong), layout.settingsHeading,
+        DrawLabel(dc, S(Str::SectionSettings), g_app.metrics.Font(TextStyle::BodyStrong), layout.settingsHeading,
             palette.textPrimary, TextLeft | TextMiddle);
 
-        const wchar_t* rowTitles[4] = {
-            L"记录频率", L"自动清理", L"登录后自动启动", L"阻止关机、重启和注销"
+        const Str rowTitles[SettingRowCount] = {
+            Str::RowIntervalTitle, Str::RowRetentionTitle, Str::RowStartupTitle,
+            Str::RowTrayTitle, Str::RowBlockTitle
         };
-        const wchar_t* rowSubtitles[4] = {
-            L"每隔多久保存一次当前工作现场",
-            L"超出保留期的记录会在下次记录后删除，0 表示永久保留",
-            L"开机登录 Windows 后在后台继续记录",
-            L"只能拒绝普通的会话结束请求，无法阻止强制关机"
+        const Str rowSubtitles[SettingRowCount] = {
+            Str::RowIntervalSubtitle, Str::RowRetentionSubtitle, Str::RowStartupSubtitle,
+            Str::RowTraySubtitle, Str::RowBlockSubtitle
         };
-        const wchar_t* rowSuffixes[4] = { L"分钟", L"天", L"", L"" };
-        for (int index = 0; index < 4; ++index)
+        for (int index = 0; index < SettingRowCount; ++index)
         {
             const SettingRow& row = layout.rows[index];
-            DrawLabel(dc, rowTitles[index], g_app.metrics.Font(TextStyle::Body), row.title,
+            DrawLabel(dc, S(rowTitles[index]), g_app.metrics.Font(TextStyle::Body), row.title,
                 palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
-            DrawLabel(dc, rowSubtitles[index], g_app.metrics.Font(TextStyle::Caption), row.subtitle,
+            DrawLabel(dc, S(rowSubtitles[index]), g_app.metrics.Font(TextStyle::Caption), row.subtitle,
                 palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
-            if (rowSuffixes[index][0] != L'\0')
-                DrawLabel(dc, rowSuffixes[index], g_app.metrics.Font(TextStyle::Body), row.suffix,
-                    palette.textSecondary, TextLeft | TextMiddle);
         }
+        DrawLabel(dc, S(Str::UnitMinutes), g_app.metrics.Font(TextStyle::Body), layout.rows[0].suffix,
+            palette.textSecondary, TextLeft | TextMiddle);
+        DrawLabel(dc, S(Str::UnitDays), g_app.metrics.Font(TextStyle::Body), layout.rows[1].suffix,
+            palette.textSecondary, TextLeft | TextMiddle);
 
-        DrawLabel(dc, L"记录保存位置", g_app.metrics.Font(TextStyle::BodyStrong), layout.storageHeading,
+        DrawLabel(dc, S(Str::SectionStorage), g_app.metrics.Font(TextStyle::BodyStrong), layout.storageHeading,
             palette.textPrimary, TextLeft | TextMiddle);
-        DrawLabel(dc, L"所有截图与结构化数据只写入本机，不会上传任何位置。",
-            g_app.metrics.Font(TextStyle::Caption), layout.storageTitle,
+        DrawLabel(dc, S(Str::StorageNote), g_app.metrics.Font(TextStyle::Caption), layout.storageTitle,
             palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
         DrawButtonText(dc, layout.open, ItemOpen, palette);
         DrawButtonText(dc, layout.preview, ItemPreview, palette);
 
-        DrawLabel(dc, L"每次记录包含 desktop-full.jpg、snapshot.json、windows.txt 与逐窗口截图。",
-            g_app.metrics.Font(TextStyle::Caption), layout.footer, palette.textTertiary,
-            TextLeft | TextMiddle | TextEllipsis);
+        DrawLabel(dc, S(Str::FooterFiles), g_app.metrics.Font(TextStyle::Caption), layout.footer,
+            palette.textTertiary, TextLeft | TextMiddle | TextEllipsis);
     }
 
     void PaintMain(HWND window)
@@ -982,6 +1154,64 @@ namespace
             RequestCapture();
     }
 
+    void RebuildIcons()
+    {
+        const Palette& palette = CurrentPalette();
+        HICON previousLarge = g_app.largeIcon;
+        HICON previousSmall = g_app.smallIcon;
+
+        g_app.largeIcon = CreateAppIcon(GetSystemMetrics(SM_CXICON), palette.accent, palette.textOnAccent);
+        g_app.smallIcon = CreateAppIcon(GetSystemMetrics(SM_CXSMICON), palette.accent, palette.textOnAccent);
+
+        if (g_app.window != nullptr)
+        {
+            SendMessageW(g_app.window, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(g_app.largeIcon));
+            SendMessageW(g_app.window, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(g_app.smallIcon));
+        }
+        UpdateTrayIcon();
+
+        // 先换上新图标再销毁旧的，避免窗口短暂没有图标。
+        if (previousLarge != nullptr) DestroyIcon(previousLarge);
+        if (previousSmall != nullptr) DestroyIcon(previousSmall);
+    }
+
+    void ApplyLanguage(int language, bool persist)
+    {
+        g_app.settings.language = language;
+        SetLanguage(static_cast<Language>(language));
+        if (persist && g_app.normalMode)
+            SaveLanguage(language);
+        RefreshStatusText();
+        UpdateMetrics(nullptr);
+        RebuildLayout();
+        UpdateTrayIcon();
+        RefreshPreviewTheme();
+        InvalidateRect(g_app.window, nullptr, TRUE);
+    }
+
+    void ShowLanguageMenu()
+    {
+        HMENU menu = CreatePopupMenu();
+        if (menu == nullptr)
+            return;
+        for (int option = 0; option <= 2; ++option)
+        {
+            const UINT flags = MF_STRING | (g_app.settings.language == option ? MF_CHECKED : MF_UNCHECKED);
+            AppendMenuW(menu, flags, LanguageMenuBase + option, S(LanguageLabel(option)));
+        }
+
+        const RECT& anchor = g_app.layout.language.bounds;
+        POINT origin{ anchor.left, anchor.bottom + Sc(4) };
+        ClientToScreen(g_app.window, &origin);
+        SetForegroundWindow(g_app.window);
+        const int choice = TrackPopupMenu(menu, TPM_LEFTALIGN | TPM_RETURNCMD | TPM_NONOTIFY,
+            origin.x, origin.y, 0, g_app.window, nullptr);
+        DestroyMenu(menu);
+
+        if (choice >= static_cast<int>(LanguageMenuBase) && choice <= static_cast<int>(LanguageMenuBase) + 2)
+            ApplyLanguage(choice - static_cast<int>(LanguageMenuBase), true);
+    }
+
     void Activate(Item item)
     {
         switch (item)
@@ -1002,6 +1232,14 @@ namespace
             }
             InvalidateRect(g_app.window, nullptr, FALSE);
             break;
+        case ItemTray:
+            g_app.settings.minimizeToTray = !g_app.settings.minimizeToTray;
+            if (g_app.normalMode)
+                SaveMinimizeToTray(g_app.settings.minimizeToTray);
+            if (!g_app.settings.minimizeToTray && IsWindowVisible(g_app.window))
+                RemoveTrayIcon();
+            InvalidateRect(g_app.window, nullptr, FALSE);
+            break;
         case ItemBlockEndSession:
             g_app.settings.blockEndSession = !g_app.settings.blockEndSession;
             if (g_app.normalMode)
@@ -1014,6 +1252,9 @@ namespace
             break;
         case ItemPreview:
             ShowPreviewWindow(g_app.window, g_app.recordsRoot, false, g_app.lastSnapshot);
+            break;
+        case ItemLanguage:
+            ShowLanguageMenu();
             break;
         default:
             break;
@@ -1115,6 +1356,7 @@ namespace
             g_app.inputBrush = CreateSolidBrush(palette.inputBackground);
             g_app.inputBrushColor = palette.inputBackground;
         }
+        RebuildIcons();
         RefreshPreviewTheme();
     }
 
@@ -1139,6 +1381,25 @@ namespace
 
     void FinishSmokeTest()
     {
+        if (g_app.traySmoke)
+        {
+            // 关闭到托盘：窗口应当收起但进程继续存活，托盘图标已注册。
+            g_app.settings.minimizeToTray = true;
+            SendMessageW(g_app.window, WM_CLOSE, 0, 0);
+            std::ostringstream report;
+            report << "tray-added=" << (g_app.trayIconAdded ? 1 : 0)
+                << "\r\nwindow-visible=" << (IsWindowVisible(g_app.window) ? 1 : 0)
+                << "\r\nwindow-alive=" << (IsWindow(g_app.window) ? 1 : 0) << "\r\n";
+
+            // 托盘菜单的“退出”走的是同一条真正退出的路径。
+            RestoreFromTray();
+            report << "restored-visible=" << (IsWindowVisible(g_app.window) ? 1 : 0) << "\r\n";
+            WriteUtf8File(Combine(g_app.recordsRoot, L"tray-smoke-ok.txt"), report.str());
+            g_app.exiting = true;
+            DestroyWindow(g_app.window);
+            return;
+        }
+
         if (g_app.shutdownSmoke)
         {
             const bool original = g_app.settings.blockEndSession;
@@ -1166,6 +1427,7 @@ namespace
             WriteUtf8File(Combine(g_app.recordsRoot,
                 g_app.previewSmoke ? L"preview-smoke-ok.txt" : L"ui-smoke-ok.txt"), "ok\r\n");
         }
+        g_app.exiting = true;
         DestroyWindow(g_app.window);
     }
 
@@ -1198,7 +1460,7 @@ namespace
         {
             auto* limits = reinterpret_cast<MINMAXINFO*>(lParam);
             const int dpi = static_cast<int>(g_app.metrics.Dpi());
-            limits->ptMinTrackSize.x = MulDiv(720, dpi, 96);
+            limits->ptMinTrackSize.x = MulDiv(760, dpi, 96);
             limits->ptMinTrackSize.y = MulDiv(480, dpi, 96);
             return 0;
         }
@@ -1360,7 +1622,14 @@ namespace
             if (wParam == VK_PRIOR) { ScrollBy(-(g_app.viewportHeight - Sc(40))); return 0; }
             if (wParam == VK_HOME) { ScrollBy(-g_app.layout.contentHeight); return 0; }
             if (wParam == VK_END) { ScrollBy(g_app.layout.contentHeight); return 0; }
-            if (wParam == VK_ESCAPE) { ShowWindow(window, SW_MINIMIZE); return 0; }
+            if (wParam == VK_ESCAPE)
+            {
+                if (g_app.settings.minimizeToTray && g_app.normalMode)
+                    HideToTray();
+                else
+                    ShowWindow(window, SW_MINIMIZE);
+                return 0;
+            }
             break;
 
         case EditKeyMessage:
@@ -1392,6 +1661,13 @@ namespace
             }
             return 0;
 
+        case TrayCallbackMessage:
+            if (LOWORD(lParam) == WM_LBUTTONDBLCLK || LOWORD(lParam) == WM_LBUTTONUP)
+                RestoreFromTray();
+            else if (LOWORD(lParam) == WM_RBUTTONUP || LOWORD(lParam) == WM_CONTEXTMENU)
+                ShowTrayMenu();
+            return 0;
+
         case WM_TIMER:
             if (wParam == CaptureTimer)
                 RequestCapture();
@@ -1415,7 +1691,7 @@ namespace
             SetCaptureTimer();
             SetState(g_app.paused ? RunState::Paused : RunState::Running);
             if (!result->warnings.empty())
-                g_app.statusDetail += L"  ·  " + std::to_wstring(result->warnings.size()) + L" 项读取受限";
+                g_app.statusDetail += Format(Str::WarningsSuffix, static_cast<int>(result->warnings.size()));
             RebuildLayout();
             InvalidateRect(window, nullptr, FALSE);
             return 0;
@@ -1426,7 +1702,7 @@ namespace
             std::unique_ptr<std::wstring> error(reinterpret_cast<std::wstring*>(lParam));
             g_app.captureRunning = false;
             SetState(RunState::Failed);
-            g_app.statusDetail = CollapseWhitespace(*error);
+            g_app.statusDetail = S(Str::CaptureFailedPrefix) + CollapseWhitespace(*error);
             RebuildLayout();
             InvalidateRect(window, nullptr, FALSE);
             return 0;
@@ -1457,6 +1733,12 @@ namespace
             return 0;
 
         case WM_CLOSE:
+            // 开启“关闭到托盘”后，关闭按钮只是收起窗口，记录继续进行。
+            if (!g_app.exiting && TrayAllowed() && g_app.settings.minimizeToTray)
+            {
+                HideToTray();
+                return 0;
+            }
             DestroyWindow(window);
             return 0;
 
@@ -1464,6 +1746,7 @@ namespace
             KillTimer(window, CaptureTimer);
             KillTimer(window, SmokeTimer);
             KillTimer(window, TickTimer);
+            RemoveTrayIcon();
             ShutdownBlockReasonDestroy(window);
             ClosePreviewWindow();
             if (g_app.normalMode && !g_app.cleanExitWritten)
@@ -1476,6 +1759,8 @@ namespace
                 DeleteObject(g_app.inputBrush);
                 g_app.inputBrush = nullptr;
             }
+            if (g_app.largeIcon != nullptr) { DestroyIcon(g_app.largeIcon); g_app.largeIcon = nullptr; }
+            if (g_app.smallIcon != nullptr) { DestroyIcon(g_app.smallIcon); g_app.smallIcon = nullptr; }
             g_app.metrics.Release();
             PostQuitMessage(0);
             return 0;
@@ -1572,22 +1857,30 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     const int uiSmokeIndex = ArgumentIndex(arguments, L"--ui-smoke");
     const int previewSmokeIndex = ArgumentIndex(arguments, L"--preview-smoke");
     const int shutdownSmokeIndex = ArgumentIndex(arguments, L"--shutdown-smoke");
+    const int traySmokeIndex = ArgumentIndex(arguments, L"--tray-smoke");
     const int smokeIndex = uiSmokeIndex >= 0 ? uiSmokeIndex
-        : (previewSmokeIndex >= 0 ? previewSmokeIndex : shutdownSmokeIndex);
+        : (previewSmokeIndex >= 0 ? previewSmokeIndex
+            : (shutdownSmokeIndex >= 0 ? shutdownSmokeIndex : traySmokeIndex));
 
     g_app.normalMode = smokeIndex < 0;
     g_app.previewSmoke = previewSmokeIndex >= 0;
     g_app.shutdownSmoke = shutdownSmokeIndex >= 0;
+    g_app.traySmoke = traySmokeIndex >= 0;
     g_app.settings = LoadSettings();
 
-    // 冒烟测试可以固定配色，方便逐一核对浅色与深色两套外观。
+    // 冒烟测试可以固定配色与语言，方便逐一核对各套外观。
     if (!g_app.normalMode)
     {
         if (HasArgument(arguments, L"--force-light"))
             SetPaletteOverride(1);
         else if (HasArgument(arguments, L"--force-dark"))
             SetPaletteOverride(2);
+        if (HasArgument(arguments, L"--force-en"))
+            g_app.settings.language = 1;
+        else if (HasArgument(arguments, L"--force-zh"))
+            g_app.settings.language = 2;
     }
+    SetLanguage(static_cast<Language>(g_app.settings.language));
 
     HANDLE mutex = nullptr;
     if (g_app.normalMode)
@@ -1636,12 +1929,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     HWND window = CreateWindowExW(
         0,
         MainClassName,
-        L"窗口足迹 Lite",
+        MainWindowTitle,
         WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
-        MulDiv(900, static_cast<int>(initialDpi), 96),
-        MulDiv(840, static_cast<int>(initialDpi), 96),
+        MulDiv(920, static_cast<int>(initialDpi), 96),
+        MulDiv(920, static_cast<int>(initialDpi), 96),
         nullptr,
         nullptr,
         instance,
@@ -1654,7 +1947,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int showCommand)
     }
 
     const bool startupLaunch = HasArgument(arguments, L"--startup");
-    ShowWindow(window, (startupLaunch && !g_app.session.previousRunWasUnclean) ? SW_MINIMIZE : showCommand);
+    if (startupLaunch && !g_app.session.previousRunWasUnclean)
+    {
+        // 开机自启时不弹窗：能收进通知区域就收，否则退回最小化。
+        if (g_app.settings.minimizeToTray && g_app.normalMode)
+            HideToTray();
+        else
+            ShowWindow(window, SW_MINIMIZE);
+    }
+    else
+    {
+        ShowWindow(window, showCommand);
+    }
     UpdateWindow(window);
     if (g_app.session.previousRunWasUnclean)
         PostMessageW(window, ShowRecoveryMessage, TRUE, 0);

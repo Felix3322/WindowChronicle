@@ -784,12 +784,16 @@ namespace Chronicle
         if (ReadRegistryDword(L"CaptureIntervalMinutes", value)) settings.intervalMinutes = max(1, min(1440, static_cast<int>(value)));
         if (ReadRegistryDword(L"RetentionDays", value)) settings.retentionDays = max(0, min(3650, static_cast<int>(value)));
         if (ReadRegistryDword(L"BlockEndSession", value)) settings.blockEndSession = value != 0;
+        if (ReadRegistryDword(L"MinimizeToTray", value)) settings.minimizeToTray = value != 0;
+        if (ReadRegistryDword(L"Language", value)) settings.language = max(0, min(2, static_cast<int>(value)));
         return settings;
     }
 
     void SaveInterval(int minutes) { WriteRegistryDword(L"CaptureIntervalMinutes", max(1, min(1440, minutes))); }
     void SaveRetention(int days) { WriteRegistryDword(L"RetentionDays", max(0, min(3650, days))); }
     void SaveBlockEndSession(bool enabled) { WriteRegistryDword(L"BlockEndSession", enabled ? 1 : 0); }
+    void SaveMinimizeToTray(bool enabled) { WriteRegistryDword(L"MinimizeToTray", enabled ? 1 : 0); }
+    void SaveLanguage(int language) { WriteRegistryDword(L"Language", max(0, min(2, language))); }
 
     bool IsStartupEnabled()
     {
@@ -832,8 +836,9 @@ namespace Chronicle
 
     void ShowExistingWindow()
     {
+        // 窗口可能正藏在通知区域里，SW_SHOW 之后才谈得上还原。
         HWND window = FindWindowW(L"WindowChronicleLiteNativeWindow", nullptr);
-        if (window) { ShowWindow(window, SW_RESTORE); SetForegroundWindow(window); }
+        if (window) { ShowWindow(window, SW_SHOW); ShowWindow(window, SW_RESTORE); SetForegroundWindow(window); }
     }
 
     void OpenFolder(const std::wstring& path)

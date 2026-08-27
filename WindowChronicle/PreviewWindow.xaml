@@ -6,7 +6,7 @@
     xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
     xmlns:vm="using:WindowChronicle.ViewModels"
     mc:Ignorable="d"
-    Title="记录浏览器">
+    Title="Window Chronicle">
 
     <Grid x:Name="RootGrid" RowDefinitions="48,Auto,Auto,*">
 
@@ -17,34 +17,34 @@
                 <FontIcon Glyph="&#xE890;" FontSize="12"
                           Foreground="{ThemeResource TextOnAccentFillColorPrimaryBrush}" />
             </Border>
-            <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.Title}" FontSize="13" FontWeight="SemiBold"
+            <TextBlock Grid.Column="1" Text="{x:Bind ViewModel.Title, Mode=OneWay}" FontSize="13" FontWeight="SemiBold"
                        VerticalAlignment="Center" Margin="10,0,0,0" />
         </Grid>
 
         <!-- IsOpen=False 时 InfoBar 自己折叠，不需要额外的可见性绑定 -->
         <InfoBar Grid.Row="1" Margin="20,0,20,12" IsClosable="False" Severity="Warning"
                  IsOpen="{x:Bind ViewModel.IsRecovery}"
-                 Title="上次运行未正常结束"
-                 Message="下面是崩溃前最后保存的工作现场。" />
+                 Title="{Binding [RecoveryHeading]}"
+                 Message="{Binding [RecoveryNotice]}" />
 
         <!-- 工具条：标题、摘要与两个动作 -->
         <Grid Grid.Row="2" Margin="20,0,20,18" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
             <StackPanel VerticalAlignment="Center" Spacing="2">
-                <TextBlock Text="{x:Bind ViewModel.Title}" Style="{StaticResource ChronicleTitleStyle}" />
+                <TextBlock Text="{x:Bind ViewModel.Title, Mode=OneWay}" Style="{StaticResource ChronicleTitleStyle}" />
                 <TextBlock Text="{x:Bind ViewModel.Summary, Mode=OneWay}"
                            Style="{StaticResource ChronicleSecondaryCaptionStyle}" />
             </StackPanel>
             <Button Grid.Column="1" Height="32" VerticalAlignment="Center" Click="OpenFolderButton_Click">
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <FontIcon Glyph="&#xE838;" FontSize="14" />
-                    <TextBlock Text="打开目录" />
+                    <TextBlock Text="{Binding [ButtonOpenFolder]}" />
                 </StackPanel>
             </Button>
             <Button Grid.Column="2" Height="32" VerticalAlignment="Center" Click="OpenImageButton_Click"
                     IsEnabled="{x:Bind ViewModel.CanOpenImage, Mode=OneWay}">
                 <StackPanel Orientation="Horizontal" Spacing="8">
                     <FontIcon Glyph="&#xEB9F;" FontSize="14" />
-                    <TextBlock Text="查看原图" />
+                    <TextBlock Text="{Binding [ButtonViewOriginal]}" />
                 </StackPanel>
             </Button>
         </Grid>
@@ -53,7 +53,7 @@
         <Grid Grid.Row="3" Margin="20,0,20,20" ColumnSpacing="12"
               ColumnDefinitions="250,300,*" RowDefinitions="Auto,*">
 
-            <TextBlock Text="记录" Style="{StaticResource ChronicleSectionHeaderStyle}" />
+            <TextBlock Text="{Binding [PaneRecords]}" Style="{StaticResource ChronicleSectionHeaderStyle}" />
             <ListView Grid.Row="1" Style="{StaticResource ChroniclePaneListStyle}"
                       ItemsSource="{x:Bind ViewModel.Records}"
                       SelectedItem="{x:Bind ViewModel.SelectedRecord, Mode=TwoWay}">
@@ -69,7 +69,7 @@
                 </ListView.ItemTemplate>
             </ListView>
 
-            <TextBlock Grid.Column="1" Text="窗口" Style="{StaticResource ChronicleSectionHeaderStyle}" />
+            <TextBlock Grid.Column="1" Text="{Binding [PaneWindows]}" Style="{StaticResource ChronicleSectionHeaderStyle}" />
             <ListView Grid.Row="1" Grid.Column="1" Style="{StaticResource ChroniclePaneListStyle}"
                       ItemsSource="{x:Bind ViewModel.Windows}"
                       SelectedItem="{x:Bind ViewModel.SelectedWindow, Mode=TwoWay}">
@@ -102,7 +102,7 @@
                         Padding="10">
                     <Grid>
                         <Image Stretch="Uniform" Source="{x:Bind ViewModel.PreviewImage, Mode=OneWay}" />
-                        <TextBlock Text="该条目没有可用截图" HorizontalAlignment="Center"
+                        <TextBlock Text="{Binding [NoScreenshot]}" HorizontalAlignment="Center"
                                    VerticalAlignment="Center"
                                    Style="{StaticResource ChronicleBodyStyle}"
                                    Foreground="{ThemeResource TextFillColorTertiaryBrush}"
@@ -110,7 +110,7 @@
                     </Grid>
                 </Border>
 
-                <TextBlock Grid.Row="1" Text="详情" Style="{StaticResource ChronicleSectionHeaderStyle}"
+                <TextBlock Grid.Row="1" Text="{Binding [PaneDetails]}" Style="{StaticResource ChronicleSectionHeaderStyle}"
                            Margin="2,16,0,8" />
                 <Border Grid.Row="2" Style="{StaticResource ChronicleCardStyle}" Padding="0">
                     <ScrollViewer Padding="16,12,12,16" VerticalScrollBarVisibility="Auto"

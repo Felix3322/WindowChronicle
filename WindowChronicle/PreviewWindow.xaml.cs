@@ -5,12 +5,13 @@ using Microsoft.UI.Xaml.Media;
 using System.Diagnostics;
 using Windows.Graphics;
 using Windows.UI;
+using WindowChronicle.Localization;
 using WindowChronicle.ViewModels;
 
 namespace WindowChronicle;
 
 /// <summary>
-/// 记录浏览器。左边选记录、中间选窗口、右边看截图与结构化详情，
+/// 记录浏览器。左边选记录、中间选窗口、右边上下放截图与结构化详情，
 /// 取代了原先只能翻 windows.txt 原始文本的对话框。
 /// </summary>
 public sealed partial class PreviewWindow : Window
@@ -20,12 +21,13 @@ public sealed partial class PreviewWindow : Window
         ViewModel = new PreviewViewModel(entries, recovery, initialDirectory);
 
         InitializeComponent();
+        RootGrid.DataContext = LocalizedStrings.Instance;
         Title = ViewModel.Title;
         SystemBackdrop = new MicaBackdrop();
         ExtendsContentIntoTitleBar = true;
         SetTitleBar(AppTitleBar);
         ConfigureWindowChrome();
-        AppWindow.Resize(new SizeInt32(1280, 820));
+        AppWindow.Resize(new SizeInt32(1280, 860));
     }
 
     public PreviewViewModel ViewModel { get; }
@@ -34,6 +36,13 @@ public sealed partial class PreviewWindow : Window
     /// 否则生成的绑定代码会用实例引用调用它。</summary>
     public Visibility PlaceholderVisibility(bool hasImage) =>
         hasImage ? Visibility.Collapsed : Visibility.Visible;
+
+    /// <summary>主窗口切换语言后调用，重建摘要与详情文案。</summary>
+    internal void RefreshLanguage()
+    {
+        ViewModel.RefreshLocalizedText();
+        Title = ViewModel.Title;
+    }
 
     private void ConfigureWindowChrome()
     {

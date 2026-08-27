@@ -1,5 +1,6 @@
 #include "WindowChronicleLite.h"
 #include "Theme.h"
+#include "Strings.h"
 #include "UiShared.h"
 
 #include <gdiplus.h>
@@ -403,30 +404,34 @@ namespace Chronicle::Ui
                     if (!item.screenshotFile.empty()) ++screenshots;
                     tabs += item.explorerTabs.size();
                 }
-                state->details.push_back({ L"记录时间",
-                    state->record.capturedAt.empty() ? L"未知" : FormatIsoTimestamp(state->record.capturedAt), true });
-                state->details.push_back({ L"窗口", std::to_wstring(state->record.windows.size()), false });
-                state->details.push_back({ L"截图", std::to_wstring(screenshots), false });
-                state->details.push_back({ L"Explorer Tab", std::to_wstring(tabs), false });
-                state->details.push_back({ L"目录", state->selectedDirectory, false });
+                state->details.push_back({ S(Str::FieldCapturedAt),
+                    state->record.capturedAt.empty() ? S(Str::ValueUnknown)
+                        : FormatIsoTimestamp(state->record.capturedAt), true });
+                state->details.push_back({ S(Str::FieldWindows),
+                    std::to_wstring(state->record.windows.size()), false });
+                state->details.push_back({ S(Str::FieldScreenshots), std::to_wstring(screenshots), false });
+                state->details.push_back({ S(Str::FieldTabs), std::to_wstring(tabs), false });
+                state->details.push_back({ S(Str::FieldDirectory), state->selectedDirectory, false });
                 return;
             }
 
             const auto& item = state->record.windows[static_cast<size_t>(state->selectedWindow)];
-            state->details.push_back({ L"标题", item.title.empty() ? L"（无标题）" : item.title, true });
-            state->details.push_back({ L"进程",
+            state->details.push_back({ S(Str::FieldTitle),
+                item.title.empty() ? S(Str::ValueNoTitle) : item.title, true });
+            state->details.push_back({ S(Str::FieldProcess),
                 item.processName + L"    PID " + std::to_wstring(item.processId), false });
-            state->details.push_back({ L"命令行",
-                item.processCommandLine.empty() ? L"不可读取" : item.processCommandLine, false });
-            state->details.push_back({ L"窗口类", item.windowClass, false });
+            state->details.push_back({ S(Str::FieldCommandLine),
+                item.processCommandLine.empty() ? S(Str::ValueUnreadable) : item.processCommandLine, false });
+            state->details.push_back({ S(Str::FieldWindowClass), item.windowClass, false });
 
             std::wstring geometry = std::to_wstring(item.bounds.width) + L" × " + std::to_wstring(item.bounds.height)
-                + L"    位于 " + std::to_wstring(item.bounds.x) + L", " + std::to_wstring(item.bounds.y);
+                + L"    " + S(Str::GeometryAt) + L" " + std::to_wstring(item.bounds.x)
+                + L", " + std::to_wstring(item.bounds.y);
             if (item.minimized)
-                geometry += L"    已最小化";
-            state->details.push_back({ L"位置与尺寸", geometry, false });
-            state->details.push_back({ L"截图状态",
-                item.screenshotStatus.empty() ? L"未知" : item.screenshotStatus, false });
+                geometry += std::wstring(L"    ") + S(Str::ValueMinimized);
+            state->details.push_back({ S(Str::FieldGeometry), geometry, false });
+            state->details.push_back({ S(Str::FieldScreenshotStatus),
+                item.screenshotStatus.empty() ? S(Str::ValueUnknown) : item.screenshotStatus, false });
 
             if (!item.explorerTabs.empty())
             {
@@ -436,11 +441,11 @@ namespace Chronicle::Ui
                     if (!tabs.empty())
                         tabs += L"\n";
                     tabs += (tab.selected ? L"● " : L"○ ");
-                    tabs += tab.displayName.empty() ? L"未命名" : tab.displayName;
+                    tabs += tab.displayName.empty() ? S(Str::ValueUnnamed) : tab.displayName;
                     tabs += L"\n    ";
-                    tabs += tab.location.empty() ? L"路径不可读取" : tab.location;
+                    tabs += tab.location.empty() ? S(Str::ValuePathUnreadable) : tab.location;
                 }
-                state->details.push_back({ L"Explorer Tab", tabs, false });
+                state->details.push_back({ S(Str::FieldTabs), tabs, false });
             }
         }
 
@@ -452,7 +457,7 @@ namespace Chronicle::Ui
 
             if (state->selectedWindow < 0)
             {
-                state->imageCaptionText = L"全桌面";
+                state->imageCaptionText = S(Str::ItemFullDesktop);
                 LoadPreviewImage(state,ImagePathOf(state, state->record.desktopScreenshot));
             }
             else if (state->selectedWindow < static_cast<int>(state->record.windows.size()))
@@ -460,7 +465,7 @@ namespace Chronicle::Ui
                 const auto& item = state->record.windows[static_cast<size_t>(state->selectedWindow)];
                 // 窗口标题常是长路径，尾部截断会丢掉最有辨识度的部分，改中间截断。
                 state->imageCaptionText = item.processName + L"  ·  " +
-                    (item.title.empty() ? std::wstring(L"（无标题）")
+                    (item.title.empty() ? std::wstring(S(Str::ValueNoTitle))
                         : TruncateMiddle(CollapseWhitespace(item.title), 52));
                 LoadPreviewImage(state,ImagePathOf(state, item.screenshotFile));
             }
@@ -487,8 +492,9 @@ namespace Chronicle::Ui
             const std::wstring stamp = state->record.capturedAt.empty()
                 ? SnapshotDay(state->selectedDirectory) + L" " + FormatSnapshotTime(state->selectedDirectory, true)
                 : FormatIsoTimestamp(state->record.capturedAt);
-            state->summary = stamp + L"    ·    " + std::to_wstring(state->record.windows.size())
-                + L" 个窗口    ·    " + std::to_wstring(tabs) + L" 个 Explorer Tab";
+            state->summary = stamp + L"    ·    "
+                + Format(Str::SummaryWindows, static_cast<int>(state->record.windows.size()))
+                + L"    ·    " + Format(Str::SummaryTabs, static_cast<int>(tabs));
             SelectWindow(state, 0);
         }
 
@@ -822,28 +828,29 @@ namespace Chronicle::Ui
                 RECT text = state->warningRect;
                 text.left += Sc(state, 42);
                 text.right -= Sc(state, 16);
-                DrawLabel(dc, L"上次运行未正常结束，下面是崩溃前最后保存的工作现场。",
+                DrawLabel(dc, S(Str::RecoveryNotice),
                     state->metrics.Font(TextStyle::Body), text, palette.textPrimary,
                     TextLeft | TextMiddle | TextEllipsis);
             }
 
-            DrawLabel(dc, state->recovery ? L"恢复工作现场" : L"记录浏览器",
+            DrawLabel(dc, S(state->recovery ? Str::RecoveryTitle : Str::PreviewTitle),
                 state->metrics.Font(TextStyle::Subtitle), state->titleRect, palette.textPrimary,
                 TextLeft | TextBottom | TextEllipsis);
             DrawLabel(dc, state->summary, state->metrics.Font(TextStyle::Caption), state->summaryRect,
                 palette.textSecondary, TextLeft | TextMiddle | TextEllipsis);
 
-            DrawLabel(dc, L"打开目录", state->metrics.Font(TextStyle::Body), state->openFolderButton,
-                palette.textPrimary, TextCenter | TextMiddle);
-            DrawLabel(dc, L"查看原图", state->metrics.Font(TextStyle::Body), state->openImageButton,
+            DrawLabel(dc, S(Str::ButtonOpenFolder), state->metrics.Font(TextStyle::Body),
+                state->openFolderButton, palette.textPrimary, TextCenter | TextMiddle);
+            DrawLabel(dc, S(Str::ButtonViewOriginal), state->metrics.Font(TextStyle::Body),
+                state->openImageButton,
                 state->currentImagePath.empty() ? palette.textDisabled : palette.textPrimary,
                 TextCenter | TextMiddle);
 
-            DrawLabel(dc, L"记录", state->metrics.Font(TextStyle::BodyStrong), state->recordsHeader,
+            DrawLabel(dc, S(Str::PaneRecords), state->metrics.Font(TextStyle::BodyStrong), state->recordsHeader,
                 palette.textPrimary, TextLeft | TextMiddle);
-            DrawLabel(dc, L"窗口", state->metrics.Font(TextStyle::BodyStrong), state->windowsHeader,
+            DrawLabel(dc, S(Str::PaneWindows), state->metrics.Font(TextStyle::BodyStrong), state->windowsHeader,
                 palette.textPrimary, TextLeft | TextMiddle);
-            DrawLabel(dc, L"详情", state->metrics.Font(TextStyle::BodyStrong), state->detailHeader,
+            DrawLabel(dc, S(Str::PaneDetails), state->metrics.Font(TextStyle::BodyStrong), state->detailHeader,
                 palette.textPrimary, TextLeft | TextMiddle);
             DrawLabel(dc, state->imageCaptionText, state->metrics.Font(TextStyle::BodyStrong),
                 state->imageCaption, palette.textPrimary, TextLeft | TextMiddle | TextEllipsis);
@@ -889,16 +896,16 @@ namespace Chronicle::Ui
                 std::wstring secondary;
                 if (index == 0)
                 {
-                    primary = L"全桌面";
-                    secondary = L"完整虚拟桌面截图";
+                    primary = S(Str::ItemFullDesktop);
+                    secondary = S(Str::ItemFullDesktopHint);
                 }
                 else
                 {
                     const auto& item = state->record.windows[static_cast<size_t>(index - 1)];
-                    primary = item.processName.empty() ? L"未知进程" : item.processName;
+                    primary = item.processName.empty() ? S(Str::ValueUnknownProcess) : item.processName;
                     secondary = CollapseWhitespace(item.title);
                     if (secondary.empty())
-                        secondary = L"（无标题）";
+                        secondary = S(Str::ValueNoTitle);
                 }
                 const RECT primaryRect{ left, top + Sc(state, 7), right, top + Sc(state, 26) };
                 const RECT secondaryRect{ left, top + Sc(state, 25), right, top + Sc(state, 42) };
@@ -937,7 +944,7 @@ namespace Chronicle::Ui
 
             if (!state->image)
             {
-                DrawLabel(dc, L"该条目没有可用截图", state->metrics.Font(TextStyle::Body), state->imageArea,
+                DrawLabel(dc, S(Str::NoScreenshot), state->metrics.Font(TextStyle::Body), state->imageArea,
                     palette.textTertiary, TextCenter | TextMiddle);
             }
         }
@@ -1358,8 +1365,7 @@ namespace Chronicle::Ui
         }
         if (entries.empty())
         {
-            MessageBoxW(owner, L"还没有可浏览的记录。第一次记录完成后就能在这里回看。",
-                L"窗口足迹 Lite", MB_OK | MB_ICONINFORMATION);
+            MessageBoxW(owner, S(Str::NoRecords), S(Str::AppName), MB_OK | MB_ICONINFORMATION);
             return;
         }
 
@@ -1372,7 +1378,7 @@ namespace Chronicle::Ui
 
         const UINT dpi = DpiForWindowCompat(owner);
         g_previewWindow = CreateWindowExW(WS_EX_APPWINDOW, PreviewClassName,
-            recovery ? L"恢复工作现场" : L"记录浏览器",
+            S(recovery ? Str::RecoveryTitle : Str::PreviewTitle),
             WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
             CW_USEDEFAULT, CW_USEDEFAULT,
             MulDiv(1240, static_cast<int>(dpi), 96), MulDiv(780, static_cast<int>(dpi), 96),
@@ -1401,6 +1407,15 @@ namespace Chronicle::Ui
         if (g_previewWindow == nullptr)
             return;
         ApplyImmersiveDarkMode(g_previewWindow, CurrentPalette().dark);
+        // 语言可能刚刚变过，标题与已生成的详情文案都要跟着刷新。
+        auto* state = StateOf(g_previewWindow);
+        if (state != nullptr)
+        {
+            SetWindowTextW(g_previewWindow, S(state->recovery ? Str::RecoveryTitle : Str::PreviewTitle));
+            if (state->records.selected >= 0)
+                SelectRecord(state, state->records.selected);
+            LayoutPreview(state);
+        }
         InvalidateRect(g_previewWindow, nullptr, TRUE);
     }
 

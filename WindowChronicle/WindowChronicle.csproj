@@ -24,7 +24,7 @@
     <ImplicitUsings>enable</ImplicitUsings>
     <ApplicationIcon />
     <AssemblyName>WindowChronicle</AssemblyName>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
     <DefaultItemExcludes>$(DefaultItemExcludes);standalone-exe-probe\**</DefaultItemExcludes>
   </PropertyGroup>
 

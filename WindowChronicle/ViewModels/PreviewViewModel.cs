@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Media.Imaging;
 using System.Collections.ObjectModel;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using WindowChronicle.Localization;
 
 namespace WindowChronicle.ViewModels;
 
@@ -64,9 +65,28 @@ public sealed class PreviewViewModel : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
+    private static string L(string key) => LocalizedStrings.Get(key);
+
+    /// <summary>语言切换后重新生成已经拼好的摘要与详情。</summary>
+    public void RefreshLocalizedText()
+    {
+        OnPropertyChanged(nameof(Title));
+        RecordListItem? record = _selectedRecord;
+        WindowListItem? window = _selectedWindow;
+        if (record is null)
+            return;
+        LoadRecord(record.DirectoryPath);
+        if (window is not null)
+        {
+            WindowListItem? same = Windows.FirstOrDefault(item => item.Index == window.Index);
+            if (same is not null)
+                SelectedWindow = same;
+        }
+    }
+
     public bool IsRecovery { get; }
 
-    public string Title => IsRecovery ? "恢复工作现场" : "记录浏览器";
+    public string Title => LocalizedStrings.Get(IsRecovery ? "RecoveryTitle" : "PreviewTitle");
 
     public ObservableCollection<RecordListItem> Records { get; } = new();
 
@@ -144,8 +164,8 @@ public sealed class PreviewViewModel : INotifyPropertyChanged
         {
             Index = -1,
             Glyph = "\uEB9F",
-            Primary = "全桌面",
-            Secondary = "完整虚拟桌面截图"
+            Primary = L("ItemFullDesktop"),
+            Secondary = L("ItemFullDesktopHint")
         });
 
         if (_manifest is not null)
@@ -157,8 +177,8 @@ public sealed class PreviewViewModel : INotifyPropertyChanged
                 {
                     Index = index,
                     Glyph = window.ExplorerTabs.Count > 0 ? "\uE8B7" : "\uE737",
-                    Primary = string.IsNullOrWhiteSpace(window.ProcessName) ? "未知进程" : window.ProcessName,
-                    Secondary = CollapseWhitespace(window.Title) is { Length: > 0 } title ? title : "（无标题）"
+                    Primary = string.IsNullOrWhiteSpace(window.ProcessName) ? L("ValueUnknownProcess") : window.ProcessName,
+                    Secondary = CollapseWhitespace(window.Title) is { Length: > 0 } title ? title : L("ValueNoTitle")
                 });
             }
         }
@@ -168,7 +188,8 @@ public sealed class PreviewViewModel : INotifyPropertyChanged
         string stamp = SnapshotReader.FormatTimestamp(_manifest?.CapturedAtLocal);
         if (string.IsNullOrEmpty(stamp))
             stamp = SnapshotReader.DayOf(directory) + " " + SnapshotReader.FormatTime(directory, null, true);
-        Summary = $"{stamp}    ·    {windowCount} 个窗口    ·    {tabCount} 个 Explorer Tab";
+        Summary = stamp + "    ·    " + LocalizedStrings.Format("SummaryWindows", windowCount)
+            + "    ·    " + LocalizedStrings.Format("SummaryTabs", tabCount);
 
         OnPropertyChanged(nameof(SelectedDirectory));
         SelectedWindow = Windows[0];
@@ -183,75 +204,76 @@ public sealed class PreviewViewModel : INotifyPropertyChanged
 
         if (item.Index < 0 || _manifest is null || item.Index >= _manifest.Windows.Count)
         {
-            ImageCaption = "全桌面";
+            ImageCaption = L("ItemFullDesktop");
             SetImage(SnapshotReader.ResolveImage(directory, _manifest?.FullDesktopScreenshot));
 
             int screenshots = (_manifest?.Windows.Count(window => !string.IsNullOrEmpty(window.ScreenshotFile)) ?? 0)
                 + (string.IsNullOrEmpty(_manifest?.FullDesktopScreenshot) ? 0 : 1);
             Details.Add(new DetailField
             {
-                Label = "记录时间",
+                Label = L("FieldCapturedAt"),
                 Value = SnapshotReader.FormatTimestamp(_manifest?.CapturedAtLocal) is { Length: > 0 } time
                     ? time
-                    : "未知",
+                    : L("ValueUnknown"),
                 Emphasis = true
             });
-            Details.Add(new DetailField { Label = "窗口", Value = (_manifest?.Windows.Count ?? 0).ToString() });
-            Details.Add(new DetailField { Label = "截图", Value = screenshots.ToString() });
+            Details.Add(new DetailField { Label = L("FieldWindows"), Value = (_manifest?.Windows.Count ?? 0).ToString() });
+            Details.Add(new DetailField { Label = L("FieldScreenshots"), Value = screenshots.ToString() });
             Details.Add(new DetailField
             {
-                Label = "Explorer Tab",
+                Label = L("FieldTabs"),
                 Value = (_manifest?.Windows.Sum(window => window.ExplorerTabs.Count) ?? 0).ToString()
             });
-            Details.Add(new DetailField { Label = "目录", Value = directory });
+            Details.Add(new DetailField { Label = L("FieldDirectory"), Value = directory });
             return;
         }
 
         WindowRecord record = _manifest.Windows[item.Index];
         // 窗口标题常常是长路径，截图标题里用“进程 · 标题”更好辨认。
         ImageCaption = record.ProcessName + "  ·  " +
-            (CollapseWhitespace(record.Title) is { Length: > 0 } title ? title : "（无标题）");
+            (CollapseWhitespace(record.Title) is { Length: > 0 } title ? title : L("ValueNoTitle"));
         SetImage(SnapshotReader.ResolveImage(directory, record.ScreenshotFile));
 
         Details.Add(new DetailField
         {
-            Label = "标题",
-            Value = string.IsNullOrWhiteSpace(record.Title) ? "（无标题）" : record.Title,
+            Label = L("FieldTitle"),
+            Value = string.IsNullOrWhiteSpace(record.Title) ? L("ValueNoTitle") : record.Title,
             Emphasis = true
         });
         Details.Add(new DetailField
         {
-            Label = "进程",
+            Label = L("FieldProcess"),
             Value = $"{record.ProcessName}    PID {record.ProcessId}"
         });
         Details.Add(new DetailField
         {
-            Label = "命令行",
-            Value = string.IsNullOrWhiteSpace(record.ProcessCommandLine) ? "不可读取" : record.ProcessCommandLine
+            Label = L("FieldCommandLine"),
+            Value = string.IsNullOrWhiteSpace(record.ProcessCommandLine) ? L("ValueUnreadable") : record.ProcessCommandLine
         });
-        Details.Add(new DetailField { Label = "窗口类", Value = record.WindowClass });
+        Details.Add(new DetailField { Label = L("FieldWindowClass"), Value = record.WindowClass });
         Details.Add(new DetailField
         {
-            Label = "位置与尺寸",
-            Value = $"{record.Bounds.Width} × {record.Bounds.Height}    位于 {record.Bounds.X}, {record.Bounds.Y}"
-                + (record.IsMinimized ? "    已最小化" : "")
+            Label = L("FieldGeometry"),
+            Value = $"{record.Bounds.Width} × {record.Bounds.Height}    {L("GeometryAt")} "
+                + $"{record.Bounds.X}, {record.Bounds.Y}"
+                + (record.IsMinimized ? "    " + L("ValueMinimized") : "")
         });
         Details.Add(new DetailField
         {
-            Label = "截图状态",
-            Value = string.IsNullOrWhiteSpace(record.ScreenshotStatus) ? "未知" : record.ScreenshotStatus
+            Label = L("FieldScreenshotStatus"),
+            Value = string.IsNullOrWhiteSpace(record.ScreenshotStatus) ? L("ValueUnknown") : record.ScreenshotStatus
         });
 
         if (record.ExplorerTabs.Count > 0)
         {
             Details.Add(new DetailField
             {
-                Label = "Explorer Tab",
+                Label = L("FieldTabs"),
                 Value = string.Join(Environment.NewLine, record.ExplorerTabs.Select(tab =>
                     (tab.IsSelected ? "● " : "○ ")
-                    + (string.IsNullOrWhiteSpace(tab.DisplayName) ? "未命名" : tab.DisplayName)
+                    + (string.IsNullOrWhiteSpace(tab.DisplayName) ? L("ValueUnnamed") : tab.DisplayName)
                     + Environment.NewLine + "    "
-                    + (string.IsNullOrWhiteSpace(tab.Location) ? "路径不可读取" : tab.Location)))
+                    + (string.IsNullOrWhiteSpace(tab.Location) ? L("ValuePathUnreadable") : tab.Location)))
             });
         }
     }

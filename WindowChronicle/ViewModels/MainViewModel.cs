@@ -3,6 +3,7 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using WindowChronicle.Localization;
 
 namespace WindowChronicle.ViewModels;
 
@@ -24,9 +25,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private bool _loading = true;
 
     private CaptureState _state = CaptureState.Running;
-    private string _statusTitle = "正在启动…";
+    private string _statusTitle = "";
     private string _statusDetail = "";
-    private string _lastCapture = "尚无";
+    private string _lastCapture = "";
     private string _windowCount = "—";
     private string _screenshotCount = "—";
     private string _explorerTabCount = "—";
@@ -34,13 +35,16 @@ public sealed class MainViewModel : INotifyPropertyChanged
     private string _messageText = "";
     private InfoBarSeverity _messageSeverity = InfoBarSeverity.Informational;
     private bool _messageOpen;
+    private bool _suspended;
+    private bool _autoStartEnabled;
     private DateTimeOffset? _nextCaptureAt;
 
     internal MainViewModel(ChronicleSettings settings, string recordsRoot, bool autoStartEnabled)
     {
         _settings = settings;
         _recordsPath = recordsRoot;
-        AutoStartEnabled = autoStartEnabled;
+        _autoStartEnabled = autoStartEnabled;
+        _lastCapture = LocalizedStrings.Get("MetricNone");
         _loading = false;
         RefreshStatusText();
     }
@@ -52,6 +56,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     /// <summary>关机保护开关发生变化。</summary>
     public event Action<bool>? ShutdownProtectionChanged;
+
+    /// <summary>关闭到托盘开关发生变化。</summary>
+    public event Action<bool>? MinimizeToTrayChanged;
 
     /// <summary>自启动写注册表失败，窗口需要把开关拨回真实状态。</summary>
     public event Action<Exception>? AutoStartFailed;
@@ -95,7 +102,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public bool CanCaptureNow => _state != CaptureState.Capturing && !IsPaused;
 
-    public string PauseLabel => IsPaused ? "继续" : "暂停";
+    public string PauseLabel => LocalizedStrings.Get(IsPaused ? "ButtonResume" : "ButtonPause");
 
     // Segoe Fluent Icons: E768 = Play, E769 = Pause
     public string PauseGlyph => IsPaused ? "\uE768" : "\uE769";
@@ -166,12 +173,10 @@ public sealed class MainViewModel : INotifyPropertyChanged
             SettingsStore.SaveRetention(days);
             OnPropertyChanged();
             ShowMessage(days == 0
-                ? "已关闭历史自动清理，记录会一直保留。"
-                : $"将保留最近 {days} 天记录，下次记录完成后清理。", InfoBarSeverity.Informational);
+                ? LocalizedStrings.Get("MessageRetentionOff")
+                : LocalizedStrings.Format("MessageRetentionOn", days), InfoBarSeverity.Informational);
         }
     }
-
-    private bool _autoStartEnabled;
 
     public bool AutoStartEnabled
     {
@@ -183,13 +188,30 @@ public sealed class MainViewModel : INotifyPropertyChanged
             try
             {
                 StartupRegistration.SetEnabled(value);
-                ShowMessage(value ? "已启用登录后自动启动。" : "已关闭登录后自动启动。", InfoBarSeverity.Success);
+                ShowMessage(LocalizedStrings.Get(value ? "MessageAutoStartOn" : "MessageAutoStartOff"),
+                    InfoBarSeverity.Success);
             }
             catch (Exception ex)
             {
                 Log.Write("修改自启动设置失败: " + ex);
                 AutoStartFailed?.Invoke(ex);
             }
+        }
+    }
+
+    public bool MinimizeToTray
+    {
+        get => _settings.MinimizeToTray;
+        set
+        {
+            if (_loading || value == _settings.MinimizeToTray)
+                return;
+            _settings.MinimizeToTray = value;
+            SettingsStore.SaveMinimizeToTray(value);
+            OnPropertyChanged();
+            MinimizeToTrayChanged?.Invoke(value);
+            ShowMessage(LocalizedStrings.Get(value ? "MessageTrayOn" : "MessageTrayOff"),
+                InfoBarSeverity.Informational);
         }
     }
 
@@ -204,11 +226,35 @@ public sealed class MainViewModel : INotifyPropertyChanged
             SettingsStore.SaveBlockEndSession(value);
             OnPropertyChanged();
             ShutdownProtectionChanged?.Invoke(value);
-            ShowMessage(value
-                    ? "已阻止普通的关机、重启和注销；系统仍可强制结束应用。"
-                    : "已允许关机、重启和注销。",
+            ShowMessage(LocalizedStrings.Get(value ? "MessageBlockOn" : "MessageBlockOff"),
                 value ? InfoBarSeverity.Warning : InfoBarSeverity.Success);
         }
+    }
+
+    public AppLanguage Language => _settings.Language;
+
+    public string LanguageLabel => LocalizedStrings.LabelFor(_settings.Language);
+
+    /// <summary>切换界面语言并立即刷新所有已生成的文案。</summary>
+    public void ApplyLanguage(AppLanguage language, bool persist)
+    {
+        _settings.Language = language;
+        LocalizedStrings.Instance.Apply(language);
+        if (persist)
+            SettingsStore.SaveLanguage(language);
+        RefreshLocalizedText();
+        OnPropertyChanged(nameof(Language));
+        OnPropertyChanged(nameof(LanguageLabel));
+    }
+
+    /// <summary>语言变化后，重新生成那些已经拼好的字符串。</summary>
+    public void RefreshLocalizedText()
+    {
+        if (_lastCapture.Length == 0 || _windowCount == "—")
+            _lastCapture = LocalizedStrings.Get("MetricNone");
+        OnPropertyChanged(nameof(LastCapture));
+        OnPropertyChanged(nameof(PauseLabel));
+        RefreshStatusText();
     }
 
     // ------------------------------------------------------------ 提示信息
@@ -240,18 +286,19 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     // ------------------------------------------------------------ 状态迁移
 
-    public void SetSuspended(string title, string detail)
+    /// <summary>预览实例：界面照常显示，但没有真正启动调度器。</summary>
+    public void SetSuspended()
     {
+        _suspended = true;
         State = CaptureState.Paused;
-        StatusTitle = title;
-        StatusDetail = detail;
+        StatusTitle = LocalizedStrings.Get("StatusPreview");
+        StatusDetail = LocalizedStrings.Get("DetailPreview");
     }
 
     public void BeginCapture()
     {
         State = CaptureState.Capturing;
-        StatusTitle = "正在记录";
-        StatusDetail = "正在保存桌面、窗口与资源管理器标签";
+        RefreshStatusText();
         OnPropertyChanged(nameof(CanCaptureNow));
     }
 
@@ -265,7 +312,7 @@ public sealed class MainViewModel : INotifyPropertyChanged
         State = IsPaused ? CaptureState.Paused : CaptureState.Running;
         RefreshStatusText();
         if (result.Warnings.Count > 0)
-            ShowMessage(string.Join("；", result.Warnings), InfoBarSeverity.Warning);
+            ShowMessage(string.Join("; ", result.Warnings), InfoBarSeverity.Warning);
     }
 
     /// <summary>没有本次结果时，用最近一条已存记录回填指标卡。</summary>
@@ -286,9 +333,9 @@ public sealed class MainViewModel : INotifyPropertyChanged
     public void FailCapture(string message)
     {
         State = CaptureState.Failed;
-        StatusTitle = "上次记录失败";
+        StatusTitle = LocalizedStrings.Get("StatusFailed");
         StatusDetail = message;
-        ShowMessage("记录失败：" + message, InfoBarSeverity.Error);
+        ShowMessage(LocalizedStrings.Format("MessageCaptureFailed", message), InfoBarSeverity.Error);
     }
 
     public void SetPaused(bool paused, DateTimeOffset? nextCaptureAt)
@@ -318,27 +365,39 @@ public sealed class MainViewModel : INotifyPropertyChanged
 
     public void RefreshStatusText()
     {
+        if (_suspended)
+        {
+            StatusTitle = LocalizedStrings.Get("StatusPreview");
+            StatusDetail = LocalizedStrings.Get("DetailPreview");
+            return;
+        }
+
         switch (_state)
         {
             case CaptureState.Capturing:
+                StatusTitle = LocalizedStrings.Get("StatusCapturing");
+                StatusDetail = LocalizedStrings.Get("DetailCapturing");
+                return;
             case CaptureState.Failed:
+                StatusTitle = LocalizedStrings.Get("StatusFailed");
                 return;
             case CaptureState.Paused:
-                StatusTitle = "已暂停";
-                StatusDetail = "定时记录已停止，随时可以继续";
+                StatusTitle = LocalizedStrings.Get("StatusPaused");
+                StatusDetail = LocalizedStrings.Get("DetailPaused");
                 return;
         }
 
-        StatusTitle = "记录中";
-        string detail = $"每 {_settings.CaptureIntervalMinutes} 分钟自动保存";
+        StatusTitle = LocalizedStrings.Get("StatusRecording");
+        string detail = LocalizedStrings.Format("DetailEveryMinutes", _settings.CaptureIntervalMinutes);
         if (_nextCaptureAt is DateTimeOffset next)
         {
             TimeSpan remaining = next - DateTimeOffset.Now;
-            detail += remaining <= TimeSpan.Zero
-                ? "  ·  即将开始"
+            string countdown = remaining <= TimeSpan.Zero
+                ? LocalizedStrings.Get("CountdownSoon")
                 : remaining.TotalMinutes >= 1
-                    ? $"  ·  下次 {(int)remaining.TotalMinutes} 分 {remaining.Seconds:00} 秒后"
-                    : $"  ·  下次 {remaining.Seconds} 秒后";
+                    ? LocalizedStrings.Format("CountdownMinutes", (int)remaining.TotalMinutes, remaining.Seconds)
+                    : LocalizedStrings.Format("CountdownSeconds", remaining.Seconds);
+            detail += LocalizedStrings.Format("DetailNextIn", countdown);
         }
         StatusDetail = detail;
     }
