@@ -1,4 +1,8 @@
 # Window Chronicle / 窗口足迹
+<img width="884" height="832" alt="image" src="https://github.com/user-attachments/assets/03211055-6b52-42bc-a53c-965e7fdf04ff" />
+<img width="1224" height="772" alt="image" src="https://github.com/user-attachments/assets/602f05dd-eb52-42fb-9261-46c0ad35c00b" />
+<img width="964" height="851" alt="image" src="https://github.com/user-attachments/assets/eef0386c-f91b-42f6-ab12-121184f96f17" />
+<img width="1264" height="811" alt="image" src="https://github.com/user-attachments/assets/e00168f7-8a11-4a55-af9a-1ba5e802af98" />
 
 Windows 工作现场定时记录器。默认每 5 分钟在本机保存一次完整桌面、可见窗口、窗口标题与进程命令行，并记录文件资源管理器每个 Tab 的路径。
 
