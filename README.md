@@ -1,23 +1,16 @@
 # Window Chronicle / 窗口足迹
-<img width="884" height="832" alt="image" src="https://github.com/user-attachments/assets/03211055-6b52-42bc-a53c-965e7fdf04ff" />
-<img width="1224" height="772" alt="image" src="https://github.com/user-attachments/assets/602f05dd-eb52-42fb-9261-46c0ad35c00b" />
-<img width="964" height="851" alt="image" src="https://github.com/user-attachments/assets/eef0386c-f91b-42f6-ab12-121184f96f17" />
-<img width="1264" height="811" alt="image" src="https://github.com/user-attachments/assets/e00168f7-8a11-4a55-af9a-1ba5e802af98" />
 
-Windows 工作现场定时记录器。默认每 5 分钟在本机保存一次完整桌面、可见窗口、窗口标题与进程命令行，并记录文件资源管理器每个 Tab 的路径。
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/03211055-6b52-42bc-a53c-965e7fdf04ff" width="49%" />
+  <img src="https://github.com/user-attachments/assets/eef0386c-f91b-42f6-ab12-121184f96f17" width="49%" />
+</p>
 
-## 功能
+<p align="center">
+  <img src="https://github.com/user-attachments/assets/602f05dd-eb52-42fb-9261-46c0ad35c00b" width="49%" />
+  <img src="https://github.com/user-attachments/assets/e00168f7-8a11-4a55-af9a-1ba5e802af98" width="49%" />
+</p>
 
-- 完整虚拟桌面截图与每个可见窗口的独立截图
-- 窗口标题、进程名、PID、命令行、窗口类和位置
-- 文件资源管理器所有 Tab 的路径与选中状态
-- 可调整记录频率与历史保留天数
-- 任意历史记录的结构化预览
-- 登录后自动启动
-- 上次异常退出时立即显示恢复预览
-- 可选阻止关机、重启和注销
-
-## 两个版本
+## 防止在意外关机后丢失所有工作数据
 
 | 版本 | 技术 | 系统要求 | 运行时 |
 | --- | --- | --- | --- |
